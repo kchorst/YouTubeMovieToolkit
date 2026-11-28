@@ -1,66 +1,70 @@
-# User Guide — YouTube Video Toolkit
+# YouTube Movie Toolkit User Guide v4.3.19
 
-## Main launcher
+See `README_SETUP.txt` for Windows installation. The launcher title shows the running version and **Running from:** identifies the installation. Use **Settings** for source/output folders, FFmpeg/FFprobe, optional local AI and YouTube connection settings. **Save and Close** applies the changes.
 
-The main launcher is centered on video workflows. The top band includes **Audio Prep Suite**, **Admin**, and **Settings**. The old right-side Audio Prep panel is intentionally removed so there is one clean launcher path.
+## Make and inspect a movie
 
-Primary video workflows:
+1. Open **Create Movie — Single Folder** and choose the trip folder containing the original photos and clips. **Output Folder** chooses the movie destination. Leave it blank to save beside the source.
+2. Use **Review / Exclude Photos and Videos** to inspect the trip and select media. Use **Exclude Selected** or **Include Selected** and click **Save Selections**. All media starts included. The choice is recorded in `.cot/show_exclude.json`; the original files stay in place.
+3. Set **Include flipbooks (optional)** and **Add music (optional)** as desired, then choose **Create Movie**. **Stop (when running)** cancels an active render. Check the per-job result and reported output path before continuing. If the result reports incomplete input, review the named item or output problem before trying again.
+4. Click **Play Finished Movie** to check the actual MP4. The timeline includes chronological stills and clips, with any included closing image last. Use only one supported `final.jpg`, `final.jpeg`, `final.png`, `final.webp`, `final.heic` or `final.heif` per trip. A separate `thumbnail.*` is for the YouTube thumbnail.
+5. Click **Next: Local Metadata** or **Create / Edit Local Metadata** to label the movie.
 
-- **Create Movie from Media Folder**
-- **Batch Create Movies from Folders**
-- **Add Sound to Existing Movie**
-- **Batch Add Sound to Movies**
+For preparation before rendering, open **Prepare & Review Images / Clips**. Run **Analyze**, review its findings, and use **Enable Apply** and **Apply** to proceed. **Review / Exclude Media** is available for choosing items individually.
 
-Additional YouTube Toolkit tools are listed below those priority workflows.
+### Batch folders
 
-## Settings
+1. Open **Create Movies — Batch Folders**. Select the parent containing separate trip folders. Review exclusions for each trip and confirm render options.
+2. Click **Create Movie**, then inspect the per-trip outcomes. Use **Next: Review Batch Movies** for completed items. Each row shows the trip source and the exact finished MP4.
+3. For a movie you want to upload, click **Review / Edit Metadata**, confirm the source and MP4 in the editor and click **Save Local Metadata**. Check **Approve this movie for upload review** after saving.
+4. Choose **Next: Review Approved Movies for Upload**. Review the selected rows and upload declarations before the final confirmation.
 
-Configure these before normal use:
+## Change the audio of an existing movie
 
-- Source pictures folder
-- Output videos folder
-- Audio/music folder
-- FFmpeg executable
-- FFprobe executable
-- YouTube `client_secrets.json`
-- YouTube `token.json`
-- Optional Audio Prep Suite folder
-- Optional Local LLM endpoint/model
+Open **Add / Replace / Remove Audio — One Movie** or **Add / Replace / Remove Audio — Batch Movies**. Select the movie or batch folder and choose **Replace/add selected audio**, **Mix with existing movie audio**, or **Remove all audio**. Click **Add / Replace Movie Audio**, or **Remove Music / Audio** in removal mode. **Play New Movie** opens the completed output when available. The original MP4 is preserved. Review the intended MP4 link again if the edited output will be uploaded.
 
-Settings are persisted locally.
+## Create and save local metadata
 
-## Create movies and add sound
+1. Open **Local Metadata — Create / Edit**, or follow the Create Movie handoff. **Browse Source Folder** opens a folder picker. **Browse Finished MP4** chooses a completed MP4. A local draft can start with only the source folder, or a standalone completed MP4.
+2. Choose **Create / Edit Local Metadata**. Verify the selected trip and movie, then enter **Title**, **Description** and **Tags (comma separated)**. The title limit is 100 characters. The description limit is 5,000 characters. Tags must fit the displayed budget.
+3. Click **Save Local Metadata** and read the confirmation. A provisional draft can be saved before the movie exists. To send it to Upload, link the finished MP4 and save again. **Next: Upload to YouTube** opens the separate upload screen after a valid saved link.
+4. If Upload shows **SAVED DRAFTS NOT READY**, read the reason for the affected row. **Choose MP4 / Edit** lets you select the finished movie and save its metadata association. If the link points to a different file, confirm any change before approving the new file for upload.
 
-For a new movie, choose **Create Movie from Media Folder**. The tool can auto-detect audio in the selected folder, or you can manually select one audio file.
+### Optional local AI
 
-For batch creation, choose **Batch Create Movies from Folders**. Each immediate subfolder becomes a separate movie.
+Start an OpenAI-compatible local model server. In **Settings**, choose **1. Use Local LLM (optional AI)**, enter the endpoint or choose **Find**, select a model and click **Test Local LLM Response**. Choose **Save and Close** after checking the result. Use **2. Manual only (no AI)** to keep the local draft workflow entirely manual.
 
-For an existing movie, choose **Add Sound to Existing Movie**. The original video is not modified; the output is saved as `*_with_audio.mp4`. Batch mode can use matching/same-folder audio for each movie or one selected audio file for all.
+In the local editor, enter factual notes and any video-specific instructions before **Preview AI Prompt** or **Generate AI Draft (Optional)**. The model uses the notes, not the footage. Review and correct the generated title, description and tags before **Save Local Metadata**. **Stop AI** disconnects the request and preserves the draft fields. The model server can continue its own calculation after the disconnect.
 
-## Audio Prep Suite
+## Upload the exact reviewed movie
 
-Audio Prep Suite is not bundled into this toolkit. The launcher searches nearby sibling folders. If not found, choose the app folder manually.
+1. Open **Upload to YouTube**. Check only the intended ready MP4 rows. Use **Play Selected Movie** with one movie selected if needed.
+2. Set the target visibility (**Private**, **Unlisted** or **Public**) and verify the audience, paid promotion, altered-content disclosure and license. A description written with AI does not by itself determine whether the uploaded *video* contains realistic synthetic media.
+3. Check **I reviewed the selected movies, metadata, and upload settings.** Use **Dry run: show exact selected uploads, without contacting YouTube** for an offline review.
+4. Choose **Upload Selected Movies**. In **Review Exact YouTube Uploads**, inspect the intended channel, each exact movie and its final settings. Click **Approve Exact Uploads** when ready.
+5. Wait for the status or a confirmed YouTube ID. **Stop Upload** requests a stop. A write already sent to YouTube can remain unresolved. Click **Check Earlier Upload** to see which movie and channel to check in YouTube Studio → Content. Choose **Video is missing — allow retry** if you checked that channel and the movie is absent. Choose **I found the video** if it is present, then enter its video ID. Choose **Cancel** if you are unsure. **Next: Manage Live** opens the separate posted-video editor.
 
-The launcher looks for app-level launchers such as `main.py`, `launcher.py`, `audio_prep_suite.py`, `launch.bat`, or an executable. It does not launch old internal audio modules directly.
+A row marked **Legacy upload history needs confirmation** needs a different review. Compare the exact movie with the existing record in YouTube Studio and use **Resolve Legacy History**. Use **Cancel** if you cannot establish whether the older record is the same movie. If several drafts reference the exact same MP4, fix the affected links before uploading. Distinct MP4s can have the same trip display name.
 
-If Audio Prep Suite itself reports `librosa` missing, fix that in Audio Prep Suite by installing its requirements into the same Python environment used to launch it.
+## Edit a video already on YouTube
 
-## Local LLM
+Open **YouTube Metadata — Review / Edit Live**. Use **Search / filter videos**, **Sort by**, and **Refresh My YouTube Videos** to find the intended upload. Select it. Up/Down navigates the video list when the focus is outside a text editor; in a text field it moves the caret.
 
-Local LLM is optional. Use **Settings → Find** or **Admin → LLM Check** to discover a running local endpoint. Supported common endpoints include llama-server, LM Studio, Ollama, and custom OpenAI-compatible URLs.
+Review and edit **Title**, **Description** and **Tags** in **Edit Metadata**. Optionally use **AI Draft (Optional)** for a suggestion. **Preview Prompt (does not generate)** shows the request, and **Generate AI Draft — Review Before Saving** calls your model. Any suggestion stays in the editor until you explicitly save. Confirm reporting settings, including **Paid promotion / sponsorship**, in **YouTube Settings** when relevant.
 
-If Local LLM is not available, use manual metadata editing.
+Choose **4. Review & Save to YouTube**, confirm the selected video and changed values, and check the result. **Saved ✓** indicates that read-back matched. An accepted result awaiting verification can be checked in **Open in YouTube Studio** or with **Refresh Selected Video**. Save again only for an intentional new change.
 
-## Admin checks
+**Delete Video Permanently…** is separate and irreversible. It requires checking ownership and typing the exact video ID.
 
-Use:
+## Manage playlists
 
-- **Toolkit Check** for overall readiness
-- **LLM Check** for local endpoint/model status
-- **Diagnostics** to copy useful debugging information
-- **Check Google Auth** to verify OAuth files
-- **Check Dependencies** for Python package imports
+- **1. All Videos — assign to playlists** lists channel videos. Use **Search title, description, tags or ID**, select the intended videos, then check one or more playlists. Click **Add Selected Videos to Checked Playlists**. Existing memberships are skipped. Review complete and incomplete membership states separately.
+- **2. Manage Playlists — view members** shows each playlist and its members. **Add Videos to this Playlist** opens the video list with that destination selected. Use **Rename Selected Playlist** to update the selected playlist's name.
+- Choose the destination and click **Copy All Videos To Destination (Keep Source)** to copy all memberships. **Advanced: Copy / Move…** includes selected-item actions. Move verifies the destination membership before removing the source membership.
+- **Remove Selected Membership** removes the selected items from the current playlist. The uploaded videos remain on YouTube. Read the result and **Show Details** before retrying an interrupted action.
 
-## Audio Prep / YouTube Toolkit bridge
+## Analytics and recovery
 
-The two apps are separate but discover each other. YouTube Toolkit launches Audio Prep Suite from the top band. Audio Prep Suite should provide the equivalent **YouTube Toolkit** launcher on its side. Audio processing dependencies stay with Audio Prep Suite.
+Open **Analytics → Pull Analytics (all videos)** to request channel statistics. **Show Leaderboard** opens the saved successful results. **Stop Analytics** requests cancellation. An incomplete new pull leaves previous successful results available.
+
+If a tool closes while opening or reports a failure, record its name, the version and **Running from:** path, and the diagnostic location shown in the launcher. Review logs or **Admin** before retrying a render or any action that may already have reached YouTube. Use a different destination or close a player holding the file if Windows reports a file lock.
