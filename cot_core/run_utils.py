@@ -83,7 +83,9 @@ def run_with_artifact(
         dur = time.time() - t0
         try:
             artifact.set_output("duration_sec", round(dur, 3))
+            artifact.finish(ok=True, return_code=0)
         except Exception:
+            # Success should not be mistaken for failure if diagnostics cannot be written.
             pass
         return result
     except Exception as e:

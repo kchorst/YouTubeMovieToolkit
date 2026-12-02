@@ -1,9 +1,10 @@
 import os
 import sys
 import argparse
-import subprocess
 from datetime import datetime
 from typing import Optional, List
+from cot_core.media_prep_stop import MediaPrepStop
+from cot_core.process_utils import ProcessStopped, ProcessTimedOut, run_process
 
 
 try:
@@ -63,8 +64,22 @@ def _run(cmd: List[str]) -> int:
     print("   ", " ".join(f'"{c}"' if " " in c else c for c in cmd))
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
-    p = subprocess.run(cmd, env=env)
-    return int(p.returncode)
+    stop = MediaPrepStop.from_environment()
+    try:
+        result = run_process(cmd, env=env, stop_event=stop, stdout_sink=_write_progress)
+    except ProcessStopped:
+        print("Media Prep stopped.", flush=True)
+        return 130
+    except ProcessTimedOut as exc:
+        print(f"Media Prep could not finish: {exc}", file=sys.stderr, flush=True)
+        return 1
+    if result.stderr:
+        print(result.stderr, file=sys.stderr, end="", flush=True)
+    return result.returncode
+
+
+def _write_progress(chunk: str) -> None:
+    print(chunk, end="", flush=True)
 
 
 def main() -> None:
@@ -130,19 +145,15 @@ def main() -> None:
         default_root = os.path.join(os.path.expanduser("~"), "Pictures")
 
     root = args.root or default_root
-    if not os.path.isdir(root):
+    if not os.path.isabs(args.project or "") and not os.path.isdir(root):
         print(f"\n  ERROR: Folder not found: {root}")
         raise SystemExit(1)
 
     project_path: Optional[str] = None
     if args.project:
-        project = args.project
-        if os.path.isabs(project) and os.path.isdir(project):
+        project = args.project if os.path.isabs(args.project) else os.path.join(root, args.project)
+        if os.path.isdir(project):
             project_path = project
-        else:
-            candidate = os.path.join(root, project)
-            if os.path.isdir(candidate):
-                project_path = candidate
 
         if not project_path:
             print(f"\n  ERROR: Project folder not found: {args.project}")

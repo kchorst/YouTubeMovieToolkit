@@ -1,73 +1,64 @@
+"""Atomic JSON diagnostics and persistent last-run records for toolkit operations."""
+from __future__ import annotations
+
 import json
 import os
+import tempfile
 import time
 import traceback
+from pathlib import Path
 from typing import Any, Dict, Optional
 
-from cot_core.logging_utils import log_exception
 
-
-def _now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%S")
-
-
-def write_json_atomic(path: str, payload: Dict[str, Any], *, log_path: Optional[str] = None) -> None:
-    tmp_path = path + ".tmp"
+def write_json_atomic(path: str, payload: Any, *, log_path: Optional[str] = None) -> None:
+    """Write a complete UTF-8 JSON document without leaving truncated files on failure."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-        os.replace(tmp_path, path)
-    except Exception as e:
-        log_exception(context=f"write_json_atomic({path})", exc=e, log_path=log_path)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", suffix=".tmp", prefix=".cot_", dir=str(target.parent), delete=False) as stream:
+            tmp_name = stream.name
+            json.dump(payload, stream, ensure_ascii=False, indent=2, default=str)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, target)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 class LastRunArtifact:
-    def __init__(
-        self,
-        *,
-        path: str,
-        tool: str,
-        inputs: Optional[Dict[str, Any]] = None,
-        log_path: Optional[str] = None,
-    ) -> None:
+    """Track one operation's inputs, outputs and result for diagnostics."""
+
+    def __init__(self, *, path: str, tool: str, inputs: Optional[Dict[str, Any]] = None, log_path: Optional[str] = None):
         self.path = path
         self.log_path = log_path
-        self.payload: Dict[str, Any] = {
+        self.data: Dict[str, Any] = {
             "tool": tool,
-            "started_at": _now_iso(),
-            "finished_at": None,
-            "ok": None,
-            "return_code": None,
-            "error": None,
-            "traceback": None,
-            "inputs": inputs or {},
+            "inputs": dict(inputs or {}),
             "outputs": {},
+            "status": "running",
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
-        write_json_atomic(self.path, self.payload, log_path=self.log_path)
+        self._save()
+
+    def _save(self) -> None:
+        write_json_atomic(self.path, self.data, log_path=self.log_path)
 
     def set_output(self, key: str, value: Any) -> None:
-        try:
-            self.payload.setdefault("outputs", {})[key] = value
-            write_json_atomic(self.path, self.payload, log_path=self.log_path)
-        except Exception as e:
-            log_exception(context="LastRunArtifact.set_output", exc=e, log_path=self.log_path)
+        self.data["outputs"][str(key)] = value
+        self._save()
 
     def finish(self, *, ok: bool, return_code: Optional[int] = None) -> None:
-        try:
-            self.payload["finished_at"] = _now_iso()
-            self.payload["ok"] = bool(ok)
-            self.payload["return_code"] = int(return_code) if return_code is not None else None
-            write_json_atomic(self.path, self.payload, log_path=self.log_path)
-        except Exception as e:
-            log_exception(context="LastRunArtifact.finish", exc=e, log_path=self.log_path)
+        self.data["status"] = "success" if ok else "failed"
+        self.data["ok"] = bool(ok)
+        self.data["return_code"] = return_code
+        self.data["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self._save()
 
     def fail(self, exc: BaseException) -> None:
-        try:
-            self.payload["finished_at"] = _now_iso()
-            self.payload["ok"] = False
-            self.payload["error"] = str(exc)
-            self.payload["traceback"] = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-            write_json_atomic(self.path, self.payload, log_path=self.log_path)
-        except Exception as e:
-            log_exception(context="LastRunArtifact.fail", exc=e, log_path=self.log_path)
+        self.data["error"] = str(exc)
+        self.data["exception_type"] = type(exc).__name__
+        self.data["traceback"] = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        self.finish(ok=False)

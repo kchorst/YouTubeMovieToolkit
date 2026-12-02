@@ -36,6 +36,7 @@ import os
 import sys
 import csv
 import json
+import tempfile
 from datetime import datetime, timedelta
 import argparse
 import socket
@@ -49,7 +50,8 @@ if sys.platform == "win32":
         pass
 
 from googleapiclient.errors import HttpError
-from socket import timeout as TimeoutError # Import specific TimeoutError
+from cot_core.last_run_utils import write_json_atomic
+from cot_core.youtube_requests import RequestBudget
 
 try:
     from google.oauth2.credentials import Credentials
@@ -171,58 +173,62 @@ def log(msg, also_print=True):
     line      = f"[{timestamp}] {msg}"
     if also_print:
         print(line)
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    try:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        if not also_print:
+            print(line, file=sys.stderr)
 
 
 # ------------------------------------------------------------
 # OAUTH AUTHENTICATION
 # ------------------------------------------------------------
 
-def authenticate():
-    """
-    Authenticate with Google OAuth2.
-    Uses shared token.json — covers Data API, Analytics API, Upload.
-    First run opens browser. Subsequent runs load token silently.
-    """
+def authenticate(*, budget=None):
+    """Authenticate both API clients with a bounded OAuth callback."""
+    budget = budget or RequestBudget.start(300)
+    budget.check()
     _maybe_force_ipv4()
     if not os.path.isfile(CLIENT_SECRETS):
-        print(f"\n  ERROR: client_secrets.json not found at:")
-        print(f"  {CLIENT_SECRETS}")
-        sys.exit(1)
+        raise FileNotFoundError(f"Client secrets file not found: {CLIENT_SECRETS}")
 
     creds = None
-
     if os.path.isfile(TOKEN_FILE):
         try:
             creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
+        except (OSError, ValueError):
+            pass
+
+    if creds and creds.expired and creds.refresh_token:
+        request = Request()
+
+        def bounded_refresh(*args, **kwargs):
+            budget.check()
+            kwargs["timeout"] = min(30, budget.remaining())
+            return request(*args, **kwargs)
+
+        try:
+            creds.refresh(bounded_refresh)
+        except InterruptedError:
+            raise
         except Exception:
             creds = None
+        if creds and creds.valid:
+            write_json_atomic(TOKEN_FILE, json.loads(creds.to_json()))
 
     if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-                log("  Token refreshed.")
-            except Exception:
-                creds = None
+        budget.check()
+        print("\n  Opening browser for Google authentication...")
+        flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRETS, SCOPES)
+        creds = flow.run_local_server(port=0, timeout_seconds=min(120, budget.remaining()),
+                                      timeout=min(30, budget.remaining()))
+        budget.check()
+        write_json_atomic(TOKEN_FILE, json.loads(creds.to_json()))
 
-        if not creds:
-            print("\n  Opening browser for Google authentication...")
-            print("  Log in with the Google account linked to your YouTube channel.")
-            flow  = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRETS, SCOPES)
-            creds = flow.run_local_server(port=0)
-            print("  Authentication successful.\n")
-
-        with open(TOKEN_FILE, "w") as f:
-            f.write(creds.to_json())
-
-    http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=60))
-
-    youtube   = build("youtube",         "v3",  http=http)
-    analytics = build("youtubeAnalytics", "v2", http=http)
-
-    return youtube, analytics
+    http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=30))
+    return build("youtube", "v3", http=http), build("youtubeAnalytics", "v2", http=http)
 
 
 # ------------------------------------------------------------
@@ -244,7 +250,16 @@ def load_upload_log():
     except Exception:
         return {}, {}
 
-    reverse = {v["youtube_id"]: k for k, v in data.items() if "youtube_id" in v}
+    if not isinstance(data, dict):
+        return {}, {}
+    # Preserve old folder-name entries, but prefer exact new movie identities.
+    reverse = {str(v["youtube_id"]): k for k, v in data.items()
+               if not str(k).startswith('_') and isinstance(v, dict) and v.get("youtube_id")}
+    modern = data.get('_movies', {})
+    if isinstance(modern, dict):
+        for movie in modern.values():
+            if isinstance(movie, dict) and movie.get('youtube_id'):
+                reverse[str(movie['youtube_id'])] = str(movie.get('folder_name') or '')
     return data, reverse
 
 
@@ -252,88 +267,65 @@ def load_upload_log():
 # CHANNEL VIDEO DISCOVERY
 # ------------------------------------------------------------
 
-def get_channel_id(youtube):
-    """Get the authenticated user's channel ID."""
-    last_err = None
-    for attempt in range(1, 4):
-        try:
-            response = youtube.channels().list(
-                part="id,snippet",
-                mine=True
-            ).execute()
-            last_err = None
-            break
-        except (TimeoutError, OSError) as e:
-            last_err = e
-            log(f"  ERROR: Connection timed out while fetching channel ID (attempt {attempt}/3): {e}")
-            if attempt < 3:
-                try:
-                    import time
-                    time.sleep(2.0 * attempt)
-                except Exception:
-                    pass
-                continue
-        except HttpError as e:
-            log(f"  ERROR: HTTP error while fetching channel ID: {e}")
-            sys.exit(1)
-
-    if last_err is not None:
-        sys.exit(1)
-
-    items = response.get("items", [])
-    if not items:
-        log("  ERROR: No channel found for this account.")
-        sys.exit(1)
-
-    channel_id   = items[0]["id"]
-    channel_name = items[0]["snippet"]["title"]
-    log(f"  Channel: {channel_name} ({channel_id})")
+def get_channel_id(youtube, *, budget=None):
+    """Use the configured channel when present; require confirmation if ambiguous."""
+    budget = budget or RequestBudget.start(120)
+    result = budget.read(youtube.channels().list(part="id,snippet", mine=True), attempts=3)
+    channels = {row["id"]: (row.get("snippet") or {}).get("title", row["id"])
+                for row in result.get("items", []) if row.get("id")}
+    preferred = _c("YT_CHANNEL_ID", "")
+    if preferred and preferred not in channels:
+        raise PermissionError("The connected OAuth account does not own the selected YouTube channel.")
+    if not preferred and len(channels) != 1:
+        raise RuntimeError("Select one connected YouTube channel ID in Settings before pulling analytics.")
+    channel_id = preferred or next(iter(channels))
+    log(f"  Channel: {channels[channel_id]} ({channel_id})")
     return channel_id
 
 
-def discover_all_videos(youtube, channel_id):
-    """
-    Discover all videos on the channel using the search API.
-    Returns list of dicts: { youtube_id, title, published_at }
-    Handles pagination — fetches all pages.
-    """
-    videos     = []
-    page_token = None
+def discover_all_videos(youtube, channel_id, cancel_event=None, *, budget=None):
+    """Read each page of the selected channel's authoritative uploads playlist."""
+    budget = budget or RequestBudget.start(300, cancel_event)
+    result = budget.read(youtube.channels().list(part="contentDetails", id=channel_id), attempts=3)
+    channels = result.get("items", [])
+    details = next((row.get("contentDetails") or {} for row in channels
+                    if row.get("id") == channel_id), {})
+    uploads = (details.get("relatedPlaylists") or {}).get("uploads")
+    if not uploads:
+        raise RuntimeError("The connected channel's uploads playlist is unavailable.")
 
+    videos = {}
+    token = None
+    tokens = set()
     print("  Discovering channel videos...", end="", flush=True)
-
     while True:
-        params = {
-            "part":       "id,snippet",
-            "channelId":  channel_id,
-            "type":       "video",
-            "maxResults": 50,
-            "order":      "date",
-        }
-        if page_token:
-            params["pageToken"] = page_token
-
         try:
-            response   = youtube.search().list(**params).execute()
-        except HttpError as e:
-            log(f"\n  ERROR discovering videos: {e}")
-            break
+            response = budget.read(youtube.playlistItems().list(
+                part="snippet,contentDetails", playlistId=uploads, pageToken=token,
+                maxResults=50), attempts=3)
+        except HttpError as exc:
+            raise RuntimeError("Analytics discovery is incomplete. The previous report was kept.") from exc
 
         for item in response.get("items", []):
-            videos.append({
-                "youtube_id":   item["id"]["videoId"],
-                "title":        item["snippet"]["title"],
-                "published_at": item["snippet"]["publishedAt"][:10],  # YYYY-MM-DD
-            })
-
-        page_token = response.get("nextPageToken")
+            snippet = item.get("snippet") or {}
+            content = item.get("contentDetails") or {}
+            video_id = content.get("videoId") or (snippet.get("resourceId") or {}).get("videoId")
+            if video_id and video_id not in videos:
+                videos[video_id] = {
+                    "youtube_id": video_id,
+                    "title": snippet.get("title") or video_id,
+                    "published_at": (content.get("videoPublishedAt") or snippet.get("publishedAt") or "")[:10],
+                }
+        token = response.get("nextPageToken")
+        if not token:
+            break
+        if token in tokens:
+            raise RuntimeError("Analytics discovery is incomplete. YouTube returned a repeated page token.")
+        tokens.add(token)
         print(".", end="", flush=True)
 
-        if not page_token:
-            break
-
     print(f" {len(videos)} videos found.\n")
-    return videos
+    return list(videos.values())
 
 
 # ------------------------------------------------------------
@@ -352,130 +344,65 @@ def get_date_range():
     return start_date.strftime("%Y-%m-%d"), end_date.strftime("%Y-%m-%d")
 
 
-def pull_video_metrics(analytics, youtube_id, start_date, end_date):
-    """
-    Pull core metrics for a single video from YouTube Analytics API.
-    Returns dict of metric values, or empty dict on failure.
-    """
+def _report_rows(analytics, *, dimensions, youtube_id, start_date, end_date,
+                 metrics, budget, channel_id, **kwargs):
+    request = analytics.reports().query(
+        ids=f"channel=={channel_id}", startDate=start_date, endDate=end_date,
+        metrics=metrics, filters=f"video=={youtube_id}", dimensions=dimensions, **kwargs)
     try:
-        response = analytics.reports().query(
-            ids=f"channel==MINE",
-            startDate=start_date,
-            endDate=end_date,
-            metrics=",".join([
-                "views",
-                "estimatedMinutesWatched",
-                "averageViewDuration",
-                "subscribersGained",
-                "subscribersLost",
-            ]),
-            filters=f"video=={youtube_id}",
-            dimensions="video",
-        ).execute()
+        result = budget.read(request, attempts=3)
+    except HttpError as exc:
+        raise RuntimeError(
+            f"Analytics metrics are incomplete for video {youtube_id} ({dimensions}). "
+            "The previous report was kept.") from exc
+    return result.get("rows", [])
 
-        log(f"  DEBUG: API response for {youtube_id}: {response}", also_print=False)
-        rows = response.get("rows", [])
-        if not rows:
-            log(f"  DEBUG: No rows found for {youtube_id} in API response.", also_print=False)
-            return {}
 
-        row = rows[0]
-        log(f"  DEBUG: Extracted row for {youtube_id}: {row}", also_print=False)
-        metrics_dict = {
-            "views":                    int(row[1]),
-            "watch_time_minutes":       round(float(row[2]), 1),
-            "avg_view_duration_seconds": int(row[3]),
-            "subscribers_gained":       int(row[4]),
-            "subscribers_lost":         int(row[5]),
-        }
-        log(f"  DEBUG: Processed metrics for {youtube_id}: {metrics_dict}", also_print=False)
-        return metrics_dict
+def pull_video_metrics(analytics, youtube_id, start_date, end_date, *, budget=None, channel_id="MINE"):
+    rows = _report_rows(
+        analytics, dimensions="video", youtube_id=youtube_id, start_date=start_date, end_date=end_date,
+        metrics="views,estimatedMinutesWatched,averageViewDuration,subscribersGained,subscribersLost",
+        budget=budget or RequestBudget.start(120), channel_id=channel_id,
+    )
+    if not rows:
+        return {}
+    row = rows[0]
+    return {
+        "views": int(row[1]), "watch_time_minutes": round(float(row[2]), 1),
+        "avg_view_duration_seconds": int(row[3]),
+        "subscribers_gained": int(row[4]), "subscribers_lost": int(row[5]),
+    }
 
-    except HttpError as e:
-        log(f"  WARNING: Could not pull metrics for {youtube_id}: {e}", also_print=False)
+
+def pull_top_countries(analytics, youtube_id, start_date, end_date, *, budget=None, channel_id="MINE"):
+    rows = _report_rows(
+        analytics, dimensions="country", youtube_id=youtube_id, start_date=start_date,
+        end_date=end_date, metrics="views", budget=budget or RequestBudget.start(120),
+        channel_id=channel_id, sort="-views", maxResults=TOP_COUNTRIES,
+    )
+    return [row[0] for row in rows]
+
+
+def pull_traffic_sources(analytics, youtube_id, start_date, end_date, *, budget=None, channel_id="MINE"):
+    rows = _report_rows(
+        analytics, dimensions="insightTrafficSourceType", youtube_id=youtube_id,
+        start_date=start_date, end_date=end_date, metrics="views",
+        budget=budget or RequestBudget.start(120), channel_id=channel_id,
+    )
+    if not rows:
         return {}
 
-
-def pull_top_countries(analytics, youtube_id, start_date, end_date):
-    """
-    Pull top countries by views for a single video.
-    Returns list of up to TOP_COUNTRIES country codes.
-    """
-    try:
-        response = analytics.reports().query(
-            ids="channel==MINE",
-            startDate=start_date,
-            endDate=end_date,
-            metrics="views",
-            filters=f"video=={youtube_id}",
-            dimensions="country",
-            sort="-views",
-            maxResults=TOP_COUNTRIES,
-        ).execute()
-
-        rows = response.get("rows", [])
-        return [row[0] for row in rows]
-
-    except HttpError:
-        return []
-
-
-def pull_traffic_sources(analytics, youtube_id, start_date, end_date):
-    """
-    Pull traffic source breakdown for a single video.
-    Returns dict: { search, suggested, external, direct, other }
-    All values as percentage of total views.
-    """
-    try:
-        response = analytics.reports().query(
-            ids="channel==MINE",
-            startDate=start_date,
-            endDate=end_date,
-            metrics="views",
-            filters=f"video=={youtube_id}",
-            dimensions="insightTrafficSourceType",
-        ).execute()
-
-        rows = response.get("rows", [])
-        if not rows:
-            return {}
-
-        # Map YouTube traffic source types to friendly names
-        source_map = {
-            "YT_SEARCH":            "traffic_search",
-            "SUGGESTED_VIDEO":      "traffic_suggested",
-            "EXT_URL":              "traffic_external",
-            "DIRECT_OR_UNKNOWN":    "traffic_direct",
-            "NO_LINK_OTHER":        "traffic_other",
-            "NOTIFICATION":         "traffic_other",
-            "PLAYLIST":             "traffic_other",
-            "SUBSCRIBER":           "traffic_other",
-            "YT_CHANNEL":           "traffic_other",
-            "END_SCREEN":           "traffic_other",
-            "CAMPAIGN_CARD":        "traffic_other",
-            "SHORTS":               "traffic_other",
-        }
-
-        total  = sum(int(r[1]) for r in rows)
-        result = {
-            "traffic_search":    0.0,
-            "traffic_suggested": 0.0,
-            "traffic_external":  0.0,
-            "traffic_direct":    0.0,
-            "traffic_other":     0.0,
-        }
-
-        for row in rows:
-            source_type = row[0]
-            views       = int(row[1])
-            key         = source_map.get(source_type, "traffic_other")
-            if total > 0:
-                result[key] = round(result[key] + (views / total * 100), 1)
-
-        return result
-
-    except HttpError:
-        return {}
+    source_map = {
+        "YT_SEARCH": "traffic_search", "RELATED_VIDEO": "traffic_suggested",
+        "EXT_URL": "traffic_external", "DIRECT_OR_UNKNOWN": "traffic_direct",
+    }
+    total = sum(int(row[1]) for row in rows)
+    result = dict.fromkeys((*source_map.values(), "traffic_other"), 0.0)
+    for source, views in rows:
+        if total > 0:
+            key = source_map.get(source, "traffic_other")
+            result[key] += int(views) / total * 100
+    return {key: round(value, 1) for key, value in result.items()}
 
 
 def format_duration(seconds):
@@ -491,22 +418,30 @@ def format_duration(seconds):
 # ANALYTICS CSV
 # ------------------------------------------------------------
 
-def save_analytics_csv(rows):
-    """
-    Write analytics data to analytics.csv.
-    Sorted by views descending.
-    Overwrites existing file completely on each run.
-    """
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-    sorted_rows = sorted(rows, key=lambda r: int(r.get("views", 0)), reverse=True)
-
-    with open(ANALYTICS_CSV, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(sorted_rows)
-
-    log(f"  Analytics saved: {ANALYTICS_CSV}")
+def save_analytics_csv(rows, *, budget=None):
+    """Publish a complete report by replacing the old CSV in one operation."""
+    target = os.path.abspath(ANALYTICS_CSV)
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    sorted_rows = sorted(rows, key=lambda row: (
+        row.get("views") is not None, row.get("views") or 0), reverse=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile("w", newline="", encoding="utf-8", dir=parent,
+                                         prefix=".analytics-", suffix=".tmp", delete=False) as stream:
+            temporary = stream.name
+            writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(sorted_rows)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if budget is not None:
+            budget.check()
+        os.replace(temporary, target)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+    log(f"  Analytics saved: {target}")
     return sorted_rows
 
 
@@ -524,12 +459,12 @@ def load_analytics_csv():
         for row in reader:
             # Convert numeric fields back to numbers
             for key in ["views", "avg_view_duration_seconds", "subscribers_gained", "subscribers_lost"]:
-                row[key] = int(row.get(key, 0))
+                row[key] = int(row[key]) if row.get(key) else None
             for key in [
                 "watch_time_minutes", "traffic_search", "traffic_suggested",
                 "traffic_external", "traffic_direct", "traffic_other",
             ]:
-                row[key] = float(row.get(key, 0.0))
+                row[key] = float(row[key]) if row.get(key) else None
             rows.append(row)
     return rows
 
@@ -548,7 +483,7 @@ def print_leaderboard(sorted_rows, n=LEADERBOARD_N):
 
     for i, row in enumerate(sorted_rows[:n], 1):
         title    = row.get("title", "")[:39]
-        views    = f"{int(row.get('views', 0)):,}"
+        views    = f"{row['views']:,}" if row.get("views") is not None else "—"
         wt_mins  = row.get("watch_time_minutes", 0)
         wt_str   = f"{wt_mins:,.0f} min" if wt_mins else "—"
         avg_dur  = row.get("avg_view_duration_formatted", "—")
@@ -561,7 +496,7 @@ def print_leaderboard(sorted_rows, n=LEADERBOARD_N):
 # MAIN ANALYTICS PULL
 # ------------------------------------------------------------
 
-def run_analytics():
+def run_analytics(cancel_event=None):
     """
     Main analytics pull function.
     1. Authenticate
@@ -569,15 +504,16 @@ def run_analytics():
     3. Pull analytics per video
     4. Save CSV and print leaderboard
     """
+    budget = RequestBudget.start(1800, cancel_event)
     print("\n  Authenticating...")
-    youtube, analytics = authenticate()
+    youtube, analytics = authenticate(budget=budget)
     print("  Authenticated.\n")
 
     # Get channel
-    channel_id = get_channel_id(youtube)
+    channel_id = get_channel_id(youtube, budget=budget)
 
     # Discover all videos
-    videos = discover_all_videos(youtube, channel_id)
+    videos = discover_all_videos(youtube, channel_id, budget=budget)
     if not videos:
         print("  No videos found on channel.")
         return
@@ -596,6 +532,8 @@ def run_analytics():
     done        = 0
 
     for i, video in enumerate(videos, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Analytics stopped; existing analytics.csv was not overwritten")
         youtube_id = video["youtube_id"]
         title      = video["title"]
         folder_name = reverse_log.get(youtube_id, "")
@@ -603,16 +541,17 @@ def run_analytics():
         print(f"  [{i}/{len(videos)}] {title[:55]}...", end="\r")
 
         # Pull all metrics
-        metrics  = pull_video_metrics(analytics, youtube_id, start_date, end_date)
-        countries = pull_top_countries(analytics, youtube_id, start_date, end_date)
-        traffic  = pull_traffic_sources(analytics, youtube_id, start_date, end_date)
+        kwargs = {"budget": budget, "channel_id": channel_id}
+        metrics = pull_video_metrics(analytics, youtube_id, start_date, end_date, **kwargs)
+        countries = pull_top_countries(analytics, youtube_id, start_date, end_date, **kwargs)
+        traffic = pull_traffic_sources(analytics, youtube_id, start_date, end_date, **kwargs)
 
         # Pad countries list to TOP_COUNTRIES length
         while len(countries) < TOP_COUNTRIES:
             countries.append("")
 
         # Format average view duration
-        avg_dur_sec = metrics.get("avg_view_duration_seconds", 0)
+        avg_dur_sec = metrics.get("avg_view_duration_seconds")
 
         row = {
             "folder_name":                folder_name,
@@ -620,22 +559,22 @@ def run_analytics():
             "youtube_url":                f"https://youtu.be/{youtube_id}",
             "title":                      title,
             "published_at":               video["published_at"],
-            "views":                      metrics.get("views", 0),
-            "watch_time_minutes":         metrics.get("watch_time_minutes", 0),
+            "views":                      metrics.get("views"),
+            "watch_time_minutes":         metrics.get("watch_time_minutes"),
             "avg_view_duration_seconds":  avg_dur_sec,
-            "avg_view_duration_formatted": format_duration(avg_dur_sec),
-            "subscribers_gained":         metrics.get("subscribers_gained", 0),
-            "subscribers_lost":           metrics.get("subscribers_lost", 0),
+            "avg_view_duration_formatted": format_duration(avg_dur_sec) if avg_dur_sec is not None else "—",
+            "subscribers_gained":         metrics.get("subscribers_gained"),
+            "subscribers_lost":           metrics.get("subscribers_lost"),
             "top_country_1":              countries[0],
             "top_country_2":              countries[1],
             "top_country_3":              countries[2],
             "top_country_4":              countries[3],
             "top_country_5":              countries[4],
-            "traffic_search":             traffic.get("traffic_search", 0),
-            "traffic_suggested":          traffic.get("traffic_suggested", 0),
-            "traffic_external":           traffic.get("traffic_external", 0),
-            "traffic_direct":             traffic.get("traffic_direct", 0),
-            "traffic_other":              traffic.get("traffic_other", 0),
+            "traffic_search":             traffic.get("traffic_search"),
+            "traffic_suggested":          traffic.get("traffic_suggested"),
+            "traffic_external":           traffic.get("traffic_external"),
+            "traffic_direct":             traffic.get("traffic_direct"),
+            "traffic_other":              traffic.get("traffic_other"),
             "date_pulled":                date_pulled,
         }
 
@@ -644,8 +583,11 @@ def run_analytics():
 
     print(f"\n  Pulled analytics for {done} videos.        ")
 
+    # Do not replace the previous analytics file after a cancellation.
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Analytics stopped; existing analytics.csv was not overwritten")
     # Save and display
-    sorted_rows = save_analytics_csv(results)
+    sorted_rows = save_analytics_csv(results, budget=budget)
     print_leaderboard(sorted_rows)
 
 
@@ -708,10 +650,14 @@ def main():
         print_leaderboard(sorted_rows)
 
     elif choice == "A":
-        run_analytics()
+        try:
+            run_analytics()
+        except (OSError, RuntimeError, HttpError, ValueError) as exc:
+            log(f"  Analytics pull failed: {exc}")
+            return 1
 
     print("  Done.")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

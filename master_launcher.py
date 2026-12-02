@@ -1,5 +1,5 @@
 """
-master_launcher.py  v4.1
+master_launcher.py — version read from VERSION
 YouTube Video Toolkit Launcher
 
 Changes from v3.4:
@@ -19,6 +19,11 @@ import time
 import traceback
 import socket
 import threading
+from cot_core.gui_child import launch_gui_child, pid_alive, read_handoff, remove_marker, watch_gui_child
+from cot_core.window_geometry import fit_dialog_to_screen
+from cot_gui.keyboard_navigation import install_keyboard_navigation
+from cot_gui.ui_dispatch import UiDispatch
+from cot_core.version_info import APP_VERSION, running_build_info, installation_instance_port
 from cot_core.logging_utils import log_exception
 from cot_core.launch_utils import launch_interactive_windows
 from cot_core.last_run_utils import LastRunArtifact
@@ -35,6 +40,7 @@ from cot_core.path_settings import (
     find_audio_prep_launcher,
     find_ffmpeg,
     find_ffprobe,
+    display_local_path,
 )
 from cot_core.local_llm import (
     chat_url_from_base,
@@ -56,7 +62,7 @@ CREATE_NO_WINDOW    = 0x08000000   # hide console — for GUI tools
 CREATE_NEW_CONSOLE  = 0x00000010   # new visible terminal — for CLI tools
 
 _SINGLE_INSTANCE_HOST = "127.0.0.1"
-_SINGLE_INSTANCE_PORT = 51337
+_SINGLE_INSTANCE_PORT = installation_instance_port()
 
 
 def _send_show_to_existing_instance() -> bool:
@@ -94,9 +100,10 @@ def _start_single_instance_server(app) -> None:
             except OSError:
                 break
             try:
+                conn.settimeout(0.5)
                 data = conn.recv(64)
                 if b"SHOW" in data:
-                    app.after(0, _handle_show)
+                    app._ui_dispatch.post(_handle_show)
             except Exception:
                 pass
             finally:
@@ -150,7 +157,9 @@ def _focus_window(win):
     win.after(80, _do)
 
 # ── master_config.json ────────────────────────────────────────
-MASTER_CONFIG_PATH = os.path.join(LAUNCHER_DIR, "master_config.json")
+from cot_core.settings_store import bootstrap, settings_file, import_from_folder
+bootstrap(LAUNCHER_DIR)
+MASTER_CONFIG_PATH = settings_file("master_config.json")
 _MASTER_DEFAULTS = {
     "audio_suite_path": "",
     "images_path":      "",
@@ -200,7 +209,7 @@ def _save_master(cfg):
 _mcfg = _load_master()
 
 # ── cot_config.json ───────────────────────────────────────────
-COT_CONFIG_PATH = os.path.join(LAUNCHER_DIR, "cot_config.json")
+COT_CONFIG_PATH = settings_file("cot_config.json")
 _COT_DEFAULTS = {
     "PICTURES_DIR":   default_pictures_dir(),
     "OUTPUT_DIR":     "",
@@ -218,6 +227,7 @@ _COT_DEFAULTS = {
     "CLIENT_SECRETS": os.path.join(LAUNCHER_DIR, "client_secrets.json"),
     "TOKEN_FILE":     os.path.join(LAUNCHER_DIR, "token.json"),
     "YT_CHANNEL_ID":  "",
+    "YT_PAID_PROMO": False,
     "CHANNEL_NAME":   "",
     "FIXED_TAGS":     [],
     "LLM_VOICE_STYLE":    "",
@@ -250,8 +260,8 @@ def _load_cot_config():
             except Exception:
                 pass
     cfg["SCRIPTS_DIR"] = LAUNCHER_DIR
-    if not (cfg.get("OUTPUT_DIR") or "").strip():
-        cfg["OUTPUT_DIR"] = default_output_dir(cfg.get("PICTURES_DIR") or default_pictures_dir())
+    # Empty output remains optional in Settings; Create Movie resolves it to source.
+    # Legacy features requiring an output root still use the existing toolkit fallback.
     if not (cfg.get("AUDIO_DIR") or "").strip():
         cfg["AUDIO_DIR"] = default_audio_dir()
     cfg["FFMPEG"] = find_ffmpeg(str(cfg.get("FFMPEG") or ""))
@@ -299,12 +309,12 @@ CLI_TOOLS = {
 
 COT_TOOLS = [
     ("Media Prep",        "media_prep_gui.py", "Curate backlog + generate flipbook previews",   "gui"),
-    ("Advanced Video Creator", "make_show_gui.py",  "Open all video creation modes and settings",     "gui"),
+    ("Create Movie — Advanced", "make_show_gui.py", "All movie creation modes and settings", "gui"),
     ("Playlist Manager",   "playlist_manager_gui.py", "Create playlists + suggest videos",      "gui"),
-    ("Metadata",           "metadata_gui.py",   "YouTube titles, tags & descriptions",          "gui"),
+    ("Local Metadata — Create / Edit", "metadata_gui.py", "Create or revise local video drafts", "gui"),
     ("Upload to YouTube",  "upload_gui.py",     "YouTube upload with quota tracker",            "gui"),
     ("Analytics",          "analytics_gui.py",  "YouTube channel & video performance",          "gui"),
-    ("View and Edit Live", "view_edit_gui.py",  "Edit published metadata (DEL=delete; Dry Run blocks)",           "gui"),
+    ("YouTube Metadata — Review / Edit Live", "view_edit_gui.py", "Edit already uploaded videos", "gui"),
 ]
 
 
@@ -317,31 +327,6 @@ def _fetch_local_llm_models(url: str) -> list[str]:
         return get_local_llm_models(url, timeout=4)
     except Exception:
         return []
-
-
-def _discover_and_persist_local_llm() -> tuple[str, str, list[str]]:
-    """Discover a running local endpoint and persist it into config."""
-    global _ccfg
-    status = discover_local_llm(_ccfg.get("LOCAL_LLM_BASE_URL") or _ccfg.get("LMSTUDIO_URL") or "")
-    if not status.ok:
-        return "", status.error or "No Local LLM endpoint found", []
-    _ccfg["LLM_MODE"] = "local_llm"
-    _ccfg["LOCAL_LLM_PROVIDER"] = status.provider
-    _ccfg["LOCAL_LLM_BASE_URL"] = status.chat_url or chat_url_from_base(status.base_url)
-    _ccfg["LMSTUDIO_URL"] = _ccfg["LOCAL_LLM_BASE_URL"]  # legacy compatibility only
-    if status.models and not _ccfg.get("MODEL_NAME"):
-        _ccfg["MODEL_NAME"] = status.models[0]
-    try:
-        _save_cot_config({
-            "LLM_MODE": _ccfg["LLM_MODE"],
-            "LOCAL_LLM_PROVIDER": _ccfg["LOCAL_LLM_PROVIDER"],
-            "LOCAL_LLM_BASE_URL": _ccfg["LOCAL_LLM_BASE_URL"],
-            "LMSTUDIO_URL": _ccfg["LOCAL_LLM_BASE_URL"],
-            "MODEL_NAME": _ccfg.get("MODEL_NAME", ""),
-        })
-    except Exception:
-        pass
-    return _ccfg["LOCAL_LLM_BASE_URL"], status.provider, list(status.models)
 
 
 # ── Folder row helper ─────────────────────────────────────────
@@ -357,7 +342,7 @@ def _folder_row(form, row_num, label_text, str_var, browse_title):
     def _browse(v=str_var, t=browse_title):
         folder = filedialog.askdirectory(title=t)
         if folder:
-            v.set(folder)
+            v.set(display_local_path(folder))
     ctk.CTkButton(fr, text="Browse", width=70, command=_browse
                   ).grid(row=0, column=1)
 
@@ -374,7 +359,7 @@ def _file_row(form, row_num, label_text, str_var, browse_title, filetypes=("JSON
     def _browse(v=str_var, t=browse_title):
         path = filedialog.askopenfilename(title=t, filetypes=[filetypes, ("All files", "*")])
         if path:
-            v.set(path)
+            v.set(display_local_path(path))
 
     ctk.CTkButton(fr, text="Browse", width=70, command=_browse).grid(row=0, column=1)
 
@@ -399,9 +384,14 @@ def _make_card(parent, title, desc, command):
 class SettingsWindow(ctk.CTkToplevel):
     def __init__(self, parent, on_save=None):
         super().__init__(parent)
-        self.title("Settings")
-        self.geometry("620x580")
-        self.resizable(False, False)
+        self.title(f"Settings — Toolkit v{APP_VERSION}")
+        fit_dialog_to_screen(self, width=820, height=660, margin_x=55, margin_y=95,
+                             min_width=560, min_height=440)
+        self._ui_dispatch = UiDispatch(self)
+        self._model_lookup_pending = False
+        self._model_test_pending = False
+        self._channel_refresh_pending = False
+        self.resizable(True, True)
         self.grab_set()
         self.on_save = on_save
         _focus_window(self)
@@ -411,7 +401,7 @@ class SettingsWindow(ctk.CTkToplevel):
         scroll.pack(fill="both", expand=True, padx=0, pady=0)
         scroll.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(scroll, text="Master Launcher Settings",
+        ctk.CTkLabel(scroll, text="Toolkit Settings (saved across upgrades)",
                      font=ctk.CTkFont(size=14, weight="bold")
                      ).grid(row=0, column=0, columnspan=2,
                              pady=(14, 4), padx=10, sticky="w")
@@ -423,13 +413,13 @@ class SettingsWindow(ctk.CTkToplevel):
                      ).grid(row=1, column=0, columnspan=2,
                              sticky="w", padx=10, pady=(10, 2))
 
-        self._audio_path   = ctk.StringVar(value=_mcfg.get("audio_suite_path", ""))
-        self._images_path  = ctk.StringVar(value=_mcfg.get("images_path", ""))
-        self._pics_path    = ctk.StringVar(value=_ccfg.get("PICTURES_DIR", ""))
-        self._output_path  = ctk.StringVar(value=_ccfg.get("OUTPUT_DIR", ""))
-        self._audio_dir_path = ctk.StringVar(value=_ccfg.get("AUDIO_DIR", default_audio_dir()))
-        self._ffmpeg_path = ctk.StringVar(value=_ccfg.get("FFMPEG", find_ffmpeg("")))
-        self._ffprobe_path = ctk.StringVar(value=_ccfg.get("FFPROBE", find_ffprobe("")))
+        self._audio_path   = ctk.StringVar(value=display_local_path(_mcfg.get("audio_suite_path", "")))
+        self._images_path  = ctk.StringVar(value=display_local_path(_mcfg.get("images_path", "")))
+        self._pics_path    = ctk.StringVar(value=display_local_path(_ccfg.get("PICTURES_DIR", "")))
+        self._output_path  = ctk.StringVar(value=display_local_path(_ccfg.get("OUTPUT_DIR", "")))
+        self._audio_dir_path = ctk.StringVar(value=display_local_path(_ccfg.get("AUDIO_DIR", default_audio_dir())))
+        self._ffmpeg_path = ctk.StringVar(value=display_local_path(_ccfg.get("FFMPEG", find_ffmpeg(""))))
+        self._ffprobe_path = ctk.StringVar(value=display_local_path(_ccfg.get("FFPROBE", find_ffprobe(""))))
         self._workflow_mode = ctk.StringVar(value=_ccfg.get("WORKFLOW_MODE", "single_or_batch"))
 
         self._ms_hold_sec = ctk.StringVar(value=str(_ccfg.get("MAKE_SHOW_FINAL_HOLD_SEC", 2.0)))
@@ -439,9 +429,11 @@ class SettingsWindow(ctk.CTkToplevel):
         _folder_row(scroll, 2,  "Audio Prep Suite",     self._audio_path,  "Select Audio Prep Suite folder")
         ctk.CTkButton(scroll, text="Find", width=60, command=self._find_audio_suite
                       ).grid(row=2, column=2, padx=(0, 10), pady=5)
-        _folder_row(scroll, 3,  "Images / Pictures",    self._images_path, "Select Images folder")
-        _folder_row(scroll, 4,  "Source pictures folder",self._pics_path,   "Select source pictures folder")
-        _folder_row(scroll, 5,  "Output videos folder",  self._output_path, "Select output videos folder")
+        ctk.CTkLabel(scroll, text="Only Source Folder is required; blank Output Folder saves beside the originals.",
+                     text_color="gray", anchor="w", justify="left").grid(
+                     row=3, column=0, columnspan=3, sticky="w", padx=10, pady=5)
+        _folder_row(scroll, 4,  "Source Folder",self._pics_path,   "Select media source folder")
+        _folder_row(scroll, 5,  "Output Folder (optional)",  self._output_path, "Select output folder")
 
         ctk.CTkLabel(
             scroll,
@@ -483,11 +475,11 @@ class SettingsWindow(ctk.CTkToplevel):
         self._llm_mode = ctk.StringVar(
             value="1" if current_mode in ("local_llm", "lmstudio_local") else "2"
         )
-        ctk.CTkRadioButton(mode_frame, text="1.  Use Local LLM (optional AI)",
+        ctk.CTkRadioButton(mode_frame, text="1. Use Local LLM (optional AI)",
                            variable=self._llm_mode, value="1",
                            command=self._on_llm_mode_change
                            ).pack(anchor="w", pady=2)
-        ctk.CTkRadioButton(mode_frame, text="2.  Manual only (no AI)",
+        ctk.CTkRadioButton(mode_frame, text="2. Manual only (no AI)",
                            variable=self._llm_mode, value="2",
                            command=self._on_llm_mode_change
                            ).pack(anchor="w", pady=2)
@@ -519,10 +511,16 @@ class SettingsWindow(ctk.CTkToplevel):
                       command=self._find_local_llm
                       ).grid(row=0, column=2, padx=(6, 0))
 
+        # Find/Refresh proves discovery only. This button verifies that the
+        # selected model actually answers a small local chat request.
+        self._test_llm_btn = ctk.CTkButton(scroll, text="Test Local LLM Response",
+            command=self._test_local_llm_response)
+        self._test_llm_btn.grid(row=15, column=0, sticky="ew", padx=10, pady=4)
+
         self._model_status = ctk.CTkLabel(scroll, text="",
                                           font=ctk.CTkFont(size=10),
-                                          text_color="gray", anchor="w")
-        self._model_status.grid(row=15, column=1, sticky="w", padx=10)
+                                          text_color="gray", anchor="w", wraplength=430, justify="left")
+        self._model_status.grid(row=15, column=1, sticky="ew", padx=10)
 
         # ── Section: YouTube ───────────────────────────────────
         ctk.CTkLabel(scroll, text="YOUTUBE",
@@ -531,8 +529,8 @@ class SettingsWindow(ctk.CTkToplevel):
                      ).grid(row=16, column=0, columnspan=2,
                              sticky="w", padx=10, pady=(14, 2))
 
-        self._client_secrets = ctk.StringVar(value=_ccfg.get("CLIENT_SECRETS", os.path.join(LAUNCHER_DIR, "client_secrets.json")))
-        self._token_file = ctk.StringVar(value=_ccfg.get("TOKEN_FILE", os.path.join(LAUNCHER_DIR, "token.json")))
+        self._client_secrets = ctk.StringVar(value=display_local_path(_ccfg.get("CLIENT_SECRETS", os.path.join(LAUNCHER_DIR, "client_secrets.json"))))
+        self._token_file = ctk.StringVar(value=display_local_path(_ccfg.get("TOKEN_FILE", os.path.join(LAUNCHER_DIR, "token.json"))))
         self._yt_channel_id = ctk.StringVar(value=_ccfg.get("YT_CHANNEL_ID", ""))
         self._channel_name = ctk.StringVar(value=_ccfg.get("CHANNEL_NAME", ""))
         tags_val = _ccfg.get("FIXED_TAGS", [])
@@ -540,6 +538,8 @@ class SettingsWindow(ctk.CTkToplevel):
             tags_val = ", ".join(tags_val)
         self._fixed_tags = ctk.StringVar(value=str(tags_val or ""))
 
+        self._paid_promo_default = ctk.StringVar(
+            value="Yes" if _ccfg.get("YT_PAID_PROMO", False) else "No")
         self._voice_style = _ccfg.get("LLM_VOICE_STYLE", "") or ""
         self._examples_block = _ccfg.get("LLM_EXAMPLES_BLOCK", "") or ""
 
@@ -578,55 +578,63 @@ class SettingsWindow(ctk.CTkToplevel):
                      ).grid(row=23, column=0, sticky="w", padx=10, pady=5)
         ctk.CTkEntry(scroll, textvariable=self._fixed_tags).grid(row=23, column=1, sticky="ew", padx=10, pady=5)
 
+        ctk.CTkLabel(scroll, text="New uploads: paid promotion", anchor="w", width=180
+                     ).grid(row=24, column=0, sticky="w", padx=10, pady=5)
+        ctk.CTkOptionMenu(scroll, variable=self._paid_promo_default, values=["No", "Yes"],
+                          width=130).grid(row=24, column=1, sticky="w", padx=10, pady=5)
+
         # LLM prompt template overrides
         ctk.CTkLabel(scroll, text="LLM voice/style override", anchor="w", width=180
-                     ).grid(row=24, column=0, sticky="nw", padx=10, pady=5)
+                     ).grid(row=25, column=0, sticky="nw", padx=10, pady=5)
         self._voice_box = ctk.CTkTextbox(scroll, height=90)
-        self._voice_box.grid(row=24, column=1, sticky="ew", padx=10, pady=5)
+        self._voice_box.grid(row=25, column=1, sticky="ew", padx=10, pady=5)
         self._voice_box.insert("1.0", self._voice_style)
 
         ctk.CTkLabel(scroll, text="LLM examples override", anchor="w", width=180
-                     ).grid(row=25, column=0, sticky="nw", padx=10, pady=5)
+                     ).grid(row=26, column=0, sticky="nw", padx=10, pady=5)
         self._examples_box = ctk.CTkTextbox(scroll, height=120)
-        self._examples_box.grid(row=25, column=1, sticky="ew", padx=10, pady=5)
+        self._examples_box.grid(row=26, column=1, sticky="ew", padx=10, pady=5)
         self._examples_box.insert("1.0", self._examples_block)
 
         # ── Section: Appearance ──────────────────────────────────
         ctk.CTkLabel(scroll, text="APPEARANCE",
                      font=ctk.CTkFont(size=11, weight="bold"),
                      text_color="gray"
-                     ).grid(row=26, column=0, columnspan=2,
+                     ).grid(row=27, column=0, columnspan=2,
                              sticky="w", padx=10, pady=(14, 2))
 
         ctk.CTkLabel(scroll, text="Theme", anchor="w", width=180
-                     ).grid(row=27, column=0, sticky="w", padx=10, pady=5)
+                     ).grid(row=28, column=0, sticky="w", padx=10, pady=5)
         self._theme = ctk.CTkOptionMenu(
             scroll, values=["system", "dark", "light"],
             command=lambda v: ctk.set_appearance_mode(v))
         self._theme.set(_mcfg.get("theme", "system"))
-        self._theme.grid(row=27, column=1, sticky="w", padx=10, pady=5)
+        self._theme.grid(row=28, column=1, sticky="w", padx=10, pady=5)
 
         # ── Section: Make Show ──────────────────────────────────
-        ctk.CTkLabel(scroll, text="MAKE SHOW",
+        ctk.CTkLabel(scroll, text="CREATE MOVIE",
                      font=ctk.CTkFont(size=11, weight="bold"),
                      text_color="gray"
-                     ).grid(row=28, column=0, columnspan=2,
+                     ).grid(row=29, column=0, columnspan=2,
                              sticky="w", padx=10, pady=(14, 2))
 
         ctk.CTkLabel(scroll, text="Final hold (sec)", anchor="w", width=180
-                     ).grid(row=29, column=0, sticky="w", padx=10, pady=5)
-        ctk.CTkEntry(scroll, textvariable=self._ms_hold_sec, width=120
-                     ).grid(row=29, column=1, sticky="w", padx=10, pady=5)
-
-        ctk.CTkLabel(scroll, text="Final fade (sec)", anchor="w", width=180
                      ).grid(row=30, column=0, sticky="w", padx=10, pady=5)
-        ctk.CTkEntry(scroll, textvariable=self._ms_fade_sec, width=120
+        ctk.CTkEntry(scroll, textvariable=self._ms_hold_sec, width=120
                      ).grid(row=30, column=1, sticky="w", padx=10, pady=5)
 
-        ctk.CTkLabel(scroll, text="Audio fade (sec)", anchor="w", width=180
+        ctk.CTkLabel(scroll, text="Final fade (sec)", anchor="w", width=180
                      ).grid(row=31, column=0, sticky="w", padx=10, pady=5)
-        ctk.CTkEntry(scroll, textvariable=self._ms_audio_fade_sec, width=120
+        ctk.CTkEntry(scroll, textvariable=self._ms_fade_sec, width=120
                      ).grid(row=31, column=1, sticky="w", padx=10, pady=5)
+
+        ctk.CTkLabel(scroll, text="Audio fade (sec)", anchor="w", width=180
+                     ).grid(row=32, column=0, sticky="w", padx=10, pady=5)
+        ctk.CTkEntry(scroll, textvariable=self._ms_audio_fade_sec, width=120
+                     ).grid(row=32, column=1, sticky="w", padx=10, pady=5)
+
+        ctk.CTkButton(self, text="Import Settings From Previous Installation",
+                      command=self._import_previous_install).pack(padx=20, pady=(6, 0), fill="x")
 
         # ── Save button ──────────────────────────────────────────
         ctk.CTkButton(self, text="Save and Close", height=36,
@@ -638,6 +646,25 @@ class SettingsWindow(ctk.CTkToplevel):
         # Auto-refresh models if Local LLM mode is active
         if _ccfg.get("LLM_MODE") in ("local_llm", "lmstudio_local"):
             self.after(300, self._refresh_models)
+
+    def _import_previous_install(self):
+        folder = filedialog.askdirectory(title="Choose your previously configured toolkit folder")
+        if not folder:
+            return
+        if not messagebox.askyesno("Import Settings",
+            "Import settings and YouTube authentication from this previous installation?\n\n"
+            "This replaces saved toolkit preferences but leaves original files untouched.\n\n" + folder):
+            return
+        try:
+            imported = import_from_folder(folder, overwrite=True)
+            if not imported:
+                raise ValueError("No configuration files were imported")
+            messagebox.showinfo("Settings imported",
+                                "Settings and available authentication copied to persistent user storage.\n"
+                                "Close and reopen the toolkit to load the imported choices.")
+            self.destroy()
+        except Exception as exc:
+            messagebox.showerror("Settings import failed", str(exc))
 
     def _find_audio_suite(self):
         found = discover_audio_prep_suite(LAUNCHER_DIR)
@@ -656,59 +683,123 @@ class SettingsWindow(ctk.CTkToplevel):
             )
 
     def _find_local_llm(self):
-        endpoint, provider, models = _discover_and_persist_local_llm()
-        if endpoint:
-            self._llm_mode.set("1")
-            self._lm_url.set(endpoint)
-            self._on_llm_mode_change()
-            if models:
-                self._model_menu.configure(values=models)
-                self._model_var.set(_ccfg.get("MODEL_NAME") or models[0])
-            self._model_status.configure(text=f"Found {provider} ({len(models)} model(s))", text_color="green")
-        else:
-            self._model_status.configure(text=provider or "No Local LLM endpoint found", text_color="orange")
-            messagebox.showinfo(
-                "Local LLM not found",
-                "No running Local LLM endpoint was found. Start llama-server, LM Studio, or Ollama, then click Find again; or paste a custom OpenAI-compatible endpoint."
-            )
+        self._lookup_local_llm(discover=True)
 
     def _on_llm_mode_change(self):
         is_lm = self._llm_mode.get() == "1"
         state = "normal" if is_lm else "disabled"
         self._url_entry.configure(state=state)
         self._model_menu.configure(state=state)
+        self._test_llm_btn.configure(state="normal" if is_lm and not self._model_test_pending else "disabled")
 
     def _refresh_models(self):
+        if self._llm_mode.get() == "1":
+            self._lookup_local_llm(discover=False)
+
+    def _lookup_local_llm(self, *, discover):
+        if self._model_lookup_pending:
+            return
+        self._model_lookup_pending = True
         url = self._lm_url.get().strip()
-        self._model_status.configure(text="Connecting to Local LLM...")
-        self.update()
-        models = _fetch_local_llm_models(url)
-        if models:
-            current = self._model_var.get()
-            self._model_menu.configure(values=models)
-            if current in models:
-                self._model_var.set(current)
+        mode = self._llm_mode.get()
+        self._model_status.configure(text="Connecting to Local LLM…", text_color="gray")
+
+        def worker():
+            endpoint, provider, error = "", "", ""
+            try:
+                models = [] if discover else _fetch_local_llm_models(url)
+                if not models:
+                    status = discover_local_llm(url)
+                    if status.ok:
+                        endpoint = status.chat_url or chat_url_from_base(status.base_url)
+                        provider, models = status.provider, list(status.models)
+                    else:
+                        error = status.error
+            except Exception as exc:
+                models, error = [], str(exc)
+            self._ui_dispatch.post(finish, endpoint, provider, models, error)
+
+        def finish(endpoint, provider, models, error):
+            self._model_lookup_pending = False
+            if (self._lm_url.get().strip(), self._llm_mode.get()) != (url, mode):
+                self._model_status.configure(text="Local LLM settings changed. Refresh to check this endpoint.")
+                return
+            if endpoint:
+                self._llm_mode.set("1")
+                self._lm_url.set(endpoint)
+                self._on_llm_mode_change()
+            if models:
+                self._model_menu.configure(values=models)
+                if self._model_var.get() not in models:
+                    self._model_var.set(models[0])
+                prefix = f"Found {provider}. " if provider else ""
+                self._model_status.configure(text=f"{prefix}{len(models)} model(s) loaded", text_color="green")
             else:
-                self._model_var.set(models[0])
-            self._model_status.configure(
-                text=f"{len(models)} model(s) loaded", text_color="green")
-        else:
-            self._model_menu.configure(values=["(Local LLM not reachable)"])
-            self._model_status.configure(
-                text="Could not reach a Local LLM endpoint. Check llama-server, LM Studio, Ollama, or custom endpoint.",
-                text_color="orange")
+                self._model_menu.configure(values=["(Local LLM not reachable)"])
+                self._model_status.configure(
+                    text=error or "Could not reach a Local LLM endpoint. Check the endpoint and try again.",
+                    text_color="orange")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _test_local_llm_response(self):
+        """Non-publishing, explicit chat probe of the *current* unsaved settings."""
+        if self._model_test_pending:
+            return
+        if self._llm_mode.get() != "1":
+            messagebox.showinfo("Local LLM disabled",
+                "Choose Local LLM mode to test a model. Manual metadata editing needs no model.", parent=self)
+            return
+        endpoint = self._lm_url.get().strip()
+        model = self._model_var.get().strip()
+        if not endpoint or not model or model.startswith("("):
+            messagebox.showerror("Local LLM setup incomplete",
+                "Set an endpoint, click Find or Refresh, then select a model before Test Local LLM Response.", parent=self)
+            return
+        self._model_test_pending = True
+        self._test_llm_btn.configure(state="disabled")
+        self._model_status.configure(text="Testing model response (no metadata saved)…", text_color="gray")
+        def worker():
+            try:
+                from cot_core.local_llm import post_chat
+                result = post_chat(endpoint, {
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Reply with only the word READY."}],
+                    "max_tokens": 24, "temperature": 0,
+                }, timeout=35)
+                choices = result.get("choices", [])
+                reply = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+                if not reply:
+                    raise RuntimeError("The endpoint answered but the selected model produced no text.")
+                result_text, good = (f"Local model responded: {reply[:90]}", True)
+            except Exception as exc:
+                result_text, good = (f"Model test failed: {exc}", False)
+            def finish():
+                self._model_test_pending = False
+                self._on_llm_mode_change()
+                if (self._lm_url.get().strip(), self._model_var.get().strip(), self._llm_mode.get()) != (endpoint, model, "1"):
+                    self._model_status.configure(text="Local LLM settings changed. Test the current model again.")
+                    return
+                self._model_status.configure(text=result_text, text_color="green" if good else "orange")
+                if not good:
+                    messagebox.showerror("Local LLM test failed", result_text, parent=self)
+            self._ui_dispatch.post(finish)
+        threading.Thread(target=worker, daemon=True).start()
 
     def _refresh_channels(self):
-        self._yt_status.configure(text="Connecting to YouTube...", text_color="gray")
-        self.update()
+        if self._channel_refresh_pending:
+            return
+        self._channel_refresh_pending = True
+        credentials = (self._client_secrets.get().strip(), self._token_file.get().strip())
+        self._yt_status.configure(text="Connecting to YouTube…", text_color="gray")
 
         def _worker():
             try:
                 try:
                     import cot_config as _cfg
                     _cfg.load(gui_mode=True)
-                    _cfg.set("CLIENT_SECRETS", self._client_secrets.get().strip(), save_now=False)
-                    _cfg.set("TOKEN_FILE", self._token_file.get().strip(), save_now=False)
+                    _cfg.set("CLIENT_SECRETS", credentials[0], save_now=False)
+                    _cfg.set("TOKEN_FILE", credentials[1], save_now=False)
                 except Exception:
                     pass
                 import youtube_upload as yt_upload
@@ -726,6 +817,10 @@ class SettingsWindow(ctk.CTkToplevel):
                 return ([], e)
 
         def _done(result):
+            self._channel_refresh_pending = False
+            if (self._client_secrets.get().strip(), self._token_file.get().strip()) != credentials:
+                self._yt_status.configure(text="Authentication paths changed. Refresh again.", text_color="orange")
+                return
             chans, err = result
             if err:
                 self._channels_menu.configure(values=["(refresh failed)"])
@@ -761,7 +856,7 @@ class SettingsWindow(ctk.CTkToplevel):
 
         def _bg():
             result = _worker()
-            self.after(0, _done, result)
+            self._ui_dispatch.post(_done, result)
 
         threading.Thread(target=_bg, daemon=True).start()
 
@@ -771,7 +866,7 @@ class SettingsWindow(ctk.CTkToplevel):
             ("audio_suite_path", self._audio_path,  "Audio Prep Suite"),
             ("images_path",      self._images_path, "Images"),
         ]:
-            path = var.get().strip()
+            path = display_local_path(var.get().strip())
             if path and not os.path.isdir(path):
                 messagebox.showerror("Not found", f"{label} folder not found:\n{path}")
                 return
@@ -782,10 +877,10 @@ class SettingsWindow(ctk.CTkToplevel):
 
         for key, var, label in [
             ("PICTURES_DIR", self._pics_path,   "Source pictures"),
-            ("OUTPUT_DIR",   self._output_path, "Output videos"),
+            ("OUTPUT_DIR",   self._output_path, "Optional output folder"),
             ("AUDIO_DIR",    self._audio_dir_path, "Audio files"),
         ]:
-            path = var.get().strip()
+            path = display_local_path(var.get().strip())
             if path and not os.path.isdir(path):
                 messagebox.showerror("Not found", f"{label} folder not found:\n{path}")
                 return
@@ -795,7 +890,7 @@ class SettingsWindow(ctk.CTkToplevel):
             ("FFMPEG", self._ffmpeg_path, "FFmpeg"),
             ("FFPROBE", self._ffprobe_path, "FFprobe"),
         ]:
-            path = var.get().strip()
+            path = display_local_path(var.get().strip())
             # Allow bare executable names such as ffmpeg/ffprobe when available on PATH.
             has_path_sep = any(sep in path for sep in (os.path.sep, os.path.altsep or "", "/", "\\") if sep)
             if path and has_path_sep and not os.path.isfile(path):
@@ -825,7 +920,7 @@ class SettingsWindow(ctk.CTkToplevel):
             _ccfg["MAKE_SHOW_FINAL_FADE_SEC"] = float(self._ms_fade_sec.get().strip() or "2.0")
             _ccfg["MAKE_SHOW_AUDIO_FADE_SEC"] = float(self._ms_audio_fade_sec.get().strip() or "2.0")
         except Exception:
-            messagebox.showerror("Invalid value", "Make Show timing fields must be numbers (seconds).")
+            messagebox.showerror("Invalid value", "Create Movie timing fields must be numbers (seconds).")
             return
 
         # Appearance
@@ -835,6 +930,7 @@ class SettingsWindow(ctk.CTkToplevel):
         _ccfg["CLIENT_SECRETS"] = self._client_secrets.get().strip()
         _ccfg["TOKEN_FILE"] = self._token_file.get().strip()
         _ccfg["YT_CHANNEL_ID"] = self._yt_channel_id.get().strip()
+        _ccfg["YT_PAID_PROMO"] = self._paid_promo_default.get() == "Yes"
         _ccfg["CHANNEL_NAME"] = self._channel_name.get().strip()
         tags_str = self._fixed_tags.get().strip()
         _ccfg["FIXED_TAGS"] = [t.strip() for t in tags_str.split(",") if t.strip()] if tags_str else []
@@ -866,6 +962,7 @@ class SettingsWindow(ctk.CTkToplevel):
                 "CLIENT_SECRETS": _ccfg.get("CLIENT_SECRETS", ""),
                 "TOKEN_FILE":     _ccfg.get("TOKEN_FILE", ""),
                 "YT_CHANNEL_ID":  _ccfg.get("YT_CHANNEL_ID", ""),
+                "YT_PAID_PROMO":  _ccfg.get("YT_PAID_PROMO", False),
                 "CHANNEL_NAME":   _ccfg.get("CHANNEL_NAME", ""),
                 "FIXED_TAGS":     _ccfg.get("FIXED_TAGS", []),
                 "LLM_VOICE_STYLE":    _ccfg.get("LLM_VOICE_STYLE", ""),
@@ -895,9 +992,10 @@ class AdminWindow(ctk.CTkToplevel):
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.title("Admin — Toolkit Configuration")
-        self.geometry("700x580")
-        self.minsize(600, 480)
+        self.title(f"Admin — Toolkit Configuration — v{APP_VERSION}")
+        self._logical_width, _ = fit_dialog_to_screen(
+            self, width=700, height=580, margin_x=55, margin_y=95,
+            min_width=560, min_height=400)
         # No grab_set() — must allow subprocess windows to get focus
         self._build_ui()
         _focus_window(self)
@@ -1222,8 +1320,15 @@ class AdminWindow(ctk.CTkToplevel):
         scoped = report.get("scoped") if isinstance(report, dict) else []
         scoped = scoped if isinstance(scoped, list) else []
 
+        warning = report.get("warning")
+        if warning:
+            self._append_log(f"{warning}\n", "error")
+        unverified = report.get("unverified") or []
+        if unverified:
+            self._append_log(f"Unverified processes left running: {len(unverified)}\n", "info")
+
         if not scoped:
-            self._append_log("No scoped orphan processes found.\n", "info")
+            self._append_log("No verified orphaned toolkit jobs were found.\n", "info")
             try:
                 LastRunArtifact(
                     path=os.path.join(LAUNCHER_DIR, "last_run_orphan_cleanup.json"),
@@ -1245,9 +1350,9 @@ class AdminWindow(ctk.CTkToplevel):
 
         ok = messagebox.askyesno(
             "Kill Orphans?",
-            "This will terminate ONLY processes whose command line contains this toolkit folder:\n"
+            "This will terminate verified jobs whose recorded toolkit owner has exited.\n"
             f"{LAUNCHER_DIR}\n\n"
-            f"Scoped matches: {len(scoped)}\n\n"
+            f"Verified jobs: {len(scoped)}\n\n"
             + "\n".join(preview_lines)
             + more
             + "\n\nProceed?",
@@ -1261,6 +1366,7 @@ class AdminWindow(ctk.CTkToplevel):
                 images=["ffmpeg.exe", "ffprobe.exe", "python.exe", "pythonw.exe"],
                 detect_only=False,
                 scope_substrings=[LAUNCHER_DIR],
+                confirmed_identities={(item["pid"], item["created"]) for item in scoped},
                 include_commandline=True,
                 log_path=os.path.join(LAUNCHER_DIR, "launcher_log.txt"),
             )
@@ -1320,15 +1426,20 @@ class AdminWindow(ctk.CTkToplevel):
 class MasterLauncher(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("YouTube Video Toolkit")
-        self.geometry("900x560")
-        self.minsize(700, 440)
+        self.title(f"YouTube Video Toolkit v{APP_VERSION}")
+        self._logical_width, _ = fit_dialog_to_screen(
+            self, width=900, height=560, margin_x=55, margin_y=95,
+            min_width=650, min_height=440)
+        self._ui_dispatch = UiDispatch(self)
+        install_keyboard_navigation(self)
+        self._gui_child = None
+        self._following = False
         self._build_ui()
         _focus_window(self)
         _start_single_instance_server(self)
 
         # Open settings on first run if paths not configured
-        if not os.path.isfile(COT_CONFIG_PATH) or not (_ccfg.get("PICTURES_DIR") and _ccfg.get("OUTPUT_DIR")):
+        if not os.path.isfile(COT_CONFIG_PATH):
             self.after(500, lambda: SettingsWindow(self, on_save=self._refresh_cards))
 
     def _build_ui(self):
@@ -1340,24 +1451,21 @@ class MasterLauncher(ctk.CTk):
         hdr.grid(row=0, column=0, sticky="ew")
         hdr.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(hdr, text="YouTube Video Toolkit",
+        ctk.CTkLabel(hdr, text=f"YouTube Video Toolkit v{APP_VERSION}",
                      font=ctk.CTkFont(size=18, weight="bold")
-                     ).grid(row=0, column=0, sticky="w", padx=20, pady=14)
-        ctk.CTkLabel(hdr, text="Video workflow + optional Audio Prep Suite",
-                     font=ctk.CTkFont(size=11), text_color="gray"
-                     ).grid(row=0, column=1, sticky="w", padx=6, pady=14)
+                     ).grid(row=0, column=0, columnspan=5, sticky="w", padx=14, pady=(8, 2))
         self.audio_btn = ctk.CTkButton(hdr, text=self._audio_button_text(), width=130, height=30,
                       fg_color="transparent", border_width=1,
                       command=self._audio_button_action
                       )
-        self.audio_btn.grid(row=0, column=2, padx=(0, 6), pady=12, sticky="e")
+        self.audio_btn.grid(row=1, column=2, padx=(0, 6), pady=(2, 8), sticky="e")
         ctk.CTkButton(hdr, text="Admin", width=75, height=30,
                       fg_color="transparent", border_width=1,
                       command=self._open_admin
-                      ).grid(row=0, column=3, padx=(0, 6), pady=12, sticky="e")
+                      ).grid(row=1, column=3, padx=(0, 6), pady=(2, 8), sticky="e")
         ctk.CTkButton(hdr, text="Settings", width=85, height=30,
                       command=self._open_settings
-                      ).grid(row=0, column=4, padx=(0, 12), pady=12, sticky="e")
+                      ).grid(row=1, column=4, padx=(0, 12), pady=(2, 8), sticky="e")
 
         # Two-column body
         body = ctk.CTkFrame(self, fg_color="transparent")
@@ -1372,12 +1480,29 @@ class MasterLauncher(ctk.CTk):
         self.v_frame = ctk.CTkScrollableFrame(body, fg_color="transparent")
         self.v_frame.grid(row=1, column=0, sticky="nsew", padx=(0, 0))
 
-        # Footer
-        ctk.CTkLabel(self, text="github.com/kchorst/youtube-movie-creator-toolkit",
-                     font=ctk.CTkFont(size=10), text_color="gray"
-                     ).grid(row=2, column=0, pady=(0, 8))
+        # Always-visible runtime identity. Never infer the running version from
+        # the ZIP filename or the last settings folder used.
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
+        footer.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(footer,
+                     text=f"v{APP_VERSION}  |  Running from: {LAUNCHER_DIR}",
+                     font=ctk.CTkFont(size=10), text_color="gray",
+                     wraplength=max(120, self._logical_width - 190), justify="left", anchor="w"
+                     ).grid(row=0, column=0, sticky="ew", padx=(2, 8))
+        ctk.CTkButton(footer, text="Copy Build Info", width=125, height=27,
+                      fg_color="transparent", border_width=1,
+                      command=self._copy_build_info
+                      ).grid(row=0, column=1, sticky="e")
 
         self._refresh_cards()
+
+    def _copy_build_info(self):
+        self.clipboard_clear()
+        self.clipboard_append(running_build_info())
+        self.update()  # preserve clipboard contents after this window closes
+        messagebox.showinfo("Build Information",
+                            running_build_info() + "\n\nCopied to clipboard.")
 
     def _refresh_cards(self):
         try:
@@ -1387,41 +1512,80 @@ class MasterLauncher(ctk.CTk):
         for w in self.v_frame.winfo_children():
             w.destroy()
 
+        ctk.CTkLabel(
+            self.v_frame, text="1  CREATE — Select and review your media",
+            font=ctk.CTkFont(size=13, weight="bold"), anchor="w",
+        ).pack(fill="x", padx=10, pady=(8, 4))
         _make_card(
-            self.v_frame,
-            "Create Movie from Media Folder",
-            "Point to one folder of images/clips, auto-detect or select audio, and render one MP4.",
+            self.v_frame, "Prepare & Review Images / Clips",
+            "Choose folders, exclude unwanted media, and preview optional flipbooks before compiling.",
+            lambda: self._launch_cot("media_prep_gui.py", "gui"),
+        )
+        _make_card(
+            self.v_frame, "Create Movie — Single Folder",
+            "Compile one folder into an MP4; music is optional and can be added later.",
             lambda: self._launch_make_show_mode("E"),
         )
         _make_card(
-            self.v_frame,
-            "Batch Create Movies from Folders",
-            "Each immediate subfolder becomes one movie. Can use per-folder detected audio or one shared track.",
+            self.v_frame, "Create Movies — Batch Folders",
+            "Process a backlog: one movie per folder, with optional individual or shared music.",
             lambda: self._launch_make_show_mode("F"),
         )
         _make_card(
-            self.v_frame,
-            "Add Sound to Existing Movie",
-            "Select an existing MP4/MOV plus audio and create a new *_with_audio.mp4 output.",
+            self.v_frame, "Create Movie — Advanced Options",
+            "All original creation modes, flipbook and audio settings.",
+            lambda: self._launch_cot("make_show_gui.py", "gui"),
+        )
+
+        ctk.CTkLabel(
+            self.v_frame, text="2  REVIEW & CHANGE — Existing MP4s",
+            font=ctk.CTkFont(size=13, weight="bold"), anchor="w",
+        ).pack(fill="x", padx=10, pady=(14, 4))
+        _make_card(
+            self.v_frame, "Add / Replace / Remove Audio — One Movie",
+            "Make a new audio version without changing the original movie.",
             lambda: self._launch_add_sound("single"),
         )
         _make_card(
-            self.v_frame,
-            "Batch Add Sound to Movies",
-            "Batch scan a folder of movies and add matching/same-folder audio without modifying originals.",
+            self.v_frame, "Add / Replace / Remove Audio — Batch Movies",
+            "Add, replace or remove audio from existing movies in a batch.",
             lambda: self._launch_add_sound("batch"),
         )
 
         ctk.CTkLabel(
-            self.v_frame,
-            text="Other YouTube Toolkit tools",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color="gray",
-            anchor="w",
+            self.v_frame, text="3  LOCAL METADATA — Create / Edit",
+            font=ctk.CTkFont(size=13, weight="bold"), anchor="w",
         ).pack(fill="x", padx=10, pady=(14, 4))
-        for label, fname, desc, mode in COT_TOOLS:
+        _make_card(self.v_frame, "Local Metadata — Create / Edit",
+                   "Create or revise local titles, descriptions and tags; optional local LLM.",
+                   lambda: self._launch_cot("metadata_gui.py", "gui"))
+
+        ctk.CTkLabel(
+            self.v_frame, text="4  UPLOAD — Set YouTube visibility",
+            font=ctk.CTkFont(size=13, weight="bold"), anchor="w",
+        ).pack(fill="x", padx=10, pady=(14, 4))
+        _make_card(self.v_frame, "Upload to YouTube",
+                   "Upload approved MP4s and set visibility and other publishing options.",
+                   lambda: self._launch_cot("upload_gui.py", "gui"))
+
+        ctk.CTkLabel(
+            self.v_frame, text="5  YOUTUBE METADATA — Review / Edit Live",
+            font=ctk.CTkFont(size=13, weight="bold"), anchor="w",
+        ).pack(fill="x", padx=10, pady=(14, 4))
+        _make_card(self.v_frame, "YouTube Metadata — Review / Edit Live",
+                   "Fetch and edit metadata for videos already uploaded to YouTube.",
+                   lambda: self._launch_cot("view_edit_gui.py", "gui"))
+
+        ctk.CTkLabel(
+            self.v_frame, text="MORE TOOLS", font=ctk.CTkFont(size=11, weight="bold"),
+            text_color="gray", anchor="w",
+        ).pack(fill="x", padx=10, pady=(14, 4))
+        for label, fname, desc in (
+            ("Playlist Manager", "playlist_manager_gui.py", "Create and manage playlists."),
+            ("Analytics", "analytics_gui.py", "Review channel and video performance."),
+        ):
             _make_card(self.v_frame, label, desc,
-                       lambda f=fname, m=mode: self._launch_cot(f, m))
+                       lambda f=fname: self._launch_cot(f, "gui"))
 
     # ── Launch handlers ──────────────────────────────────────────
 
@@ -1452,118 +1616,73 @@ class MasterLauncher(ctk.CTk):
         env = {"YT_ADD_SOUND_MODE": "batch" if mode == "batch" else "single"}
         self._launch_cot("add_sound_gui.py", "gui", extra_env=env)
 
+    def _tool_finished(self):
+        self._following = False
+        self.deiconify()
+        self.lift()
+
+    def _follow_handoff(self, child, last_pid):
+        """Keep the launcher hidden while a tool hands the workflow to another.
+
+        Returns True when a live successor is being followed.
+        """
+        if child.handoff is None:
+            return False
+        pid = read_handoff(child.handoff)
+        if not pid or pid == last_pid or not pid_alive(pid):
+            remove_marker(child.handoff)
+            return False
+        self._following = True
+
+        def poll():
+            if pid_alive(pid):
+                self.after(1000, poll)
+            elif not self._follow_handoff(child, pid):
+                self._tool_finished()
+
+        self.after(1000, poll)
+        return True
+
     def _launch_cot(self, filename: str, mode: str, extra_env: dict | None = None):
-        """
-        Launch a Video Toolkit tool.
-        mode='cli'  -> CREATE_NEW_CONSOLE (user needs to interact in terminal)
-        mode='gui'  -> CREATE_NO_WINDOW   (suppress console, GUI only)
-        """
-        # Look in cot_gui/ first, then directly in LAUNCHER_DIR
-        candidates = [
-            os.path.join(LAUNCHER_DIR, "cot_gui", filename),
-            os.path.join(LAUNCHER_DIR, filename),
-        ]
-        target = next((p for p in candidates if os.path.isfile(p)), None)
-
-        if not target:
-            expected = os.path.join(LAUNCHER_DIR, "cot_gui", filename)
-            messagebox.showerror(
-                "Script not found",
-                f"Could not find:  {filename}\n\n"
-                f"Expected location:\n{expected}\n\n"
-                f"Make sure the cot_gui folder is in:\n{LAUNCHER_DIR}"
-            )
-            _log(f"Launch failed: {filename} not found in {LAUNCHER_DIR}")
-            return
-
-        env = os.environ.copy()
-        if extra_env:
-            env.update({str(k): str(v) for k, v in extra_env.items()})
-        env["COT_SCRIPTS_DIR"] = LAUNCHER_DIR
-        env["PYTHONPATH"] = LAUNCHER_DIR
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-
-        # For GUI tools, capture stderr to a log file so we can diagnose crashes
-        stderr_log = os.path.join(LAUNCHER_DIR, "child_stderr.log")
-
+        """Start a guarded workflow or a legacy interactive tool."""
+        env = dict(os.environ, COT_SCRIPTS_DIR=LAUNCHER_DIR, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        env.update(extra_env or {})
         try:
             if mode == "cli":
-                # CLI tool — open in a new console window and keep it open
-                if sys.platform == "win32":
-                    ok = launch_interactive_windows(
-                        title=f"Video Toolkit Tool — {os.path.basename(target)}",
-                        cmd=[sys.executable, target],
-                        cwd=LAUNCHER_DIR,
-                        env=env,
-                        bat_path=os.path.join(LAUNCHER_DIR, "_launcher_cli.bat"),
-                        log_path=os.path.join(LAUNCHER_DIR, "launcher_log.txt"),
-                    )
-                    if not ok:
-                        raise RuntimeError("Failed to open CLI terminal (see launcher_log.txt).")
-                    class _DummyProc:
-                        pid = -1
-                    proc = _DummyProc()
-                else:
-                    # For non-Windows, use previous behavior (or improve if needed for specific terminals)
-                    proc = subprocess.Popen(
-                        [sys.executable, target],
-                        cwd=LAUNCHER_DIR,
-                        env=env,
-                        **({"start_new_session": True} if sys.platform != "win32" else {}),
-                    )
-            else:
-                # GUI tool — capture stderr so crashes are visible in log
-                stderr_f = open(stderr_log, "w", encoding="utf-8")
-                proc = subprocess.Popen(
-                    [sys.executable, target],
-                    cwd=LAUNCHER_DIR,
-                    env=env,
-                    stderr=stderr_f,
-                    creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                    **({"start_new_session": True} if sys.platform != "win32" else {}),
+                target = os.path.join(LAUNCHER_DIR, filename)
+                ok = launch_interactive_windows(
+                    title=f"Video Toolkit Tool — {filename}", cmd=[sys.executable, target],
+                    cwd=LAUNCHER_DIR, env=env,
+                    log_path=os.path.join(LAUNCHER_DIR, "launcher_log.txt"),
                 )
-                stderr_f.close()
+                if not ok:
+                    raise RuntimeError("Could not open the interactive terminal.")
+                return
 
-            try:
-                pid = getattr(proc, "pid", None)
-            except Exception:
-                pid = None
-            if pid is None or int(pid) < 0:
-                _log(f"Launched {mode.upper()} tool: {target}")
-            else:
-                _log(f"Launched {mode.upper()} tool: {target} (pid {pid})")
+            # Docked and minimized launchers can be shown again by the child's
+            # Back action. While that child is alive, don't start duplicates.
+            if self._gui_child is not None or self._following:
+                return
+            child = launch_gui_child(LAUNCHER_DIR, filename, env)
+            self._gui_child = child
+            _log(f"Launched {filename} (pid {child.process.pid})")
 
-            # Minimize the launcher so the new tool can get focus
-            self.iconify()
-
-            if mode == "gui":
-                # Check for quick exit (crash) and show error if so
-                self.after(2000, lambda p=proc, t=target: self._check_exit(p, t))
-
-        except Exception as e:
-            _log(f"Popen failed: {target}: {e}")
-            messagebox.showerror("Launch Error", f"Failed to start:\n{filename}\n\n{e}")
-
-    def _check_exit(self, proc, target):
-        """If a GUI tool exited within 2s, read stderr and show the error."""
-        ret = proc.poll()
-        if ret is not None and ret != 0:
-            stderr_log = os.path.join(LAUNCHER_DIR, "child_stderr.log")
-            err = ""
-            try:
-                err = open(stderr_log, encoding="utf-8", errors="replace").read().strip()
-            except Exception:
-                pass
-            _log(f"Tool crashed (exit {ret}): {target}\n{err}")
-            if err:
-                # Show last 20 lines — most relevant part
-                lines = err.strip().splitlines()
-                snippet = "\n".join(lines[-20:])
+            def closed(status, reason):
+                self._gui_child = None
+                if status == 0 and not reason and self._follow_handoff(child, child.process.pid):
+                    return
+                self._tool_finished()
+                if status == 0 and not reason:
+                    return
+                detail = child.diagnostic_tail() or reason or f"The tool exited with status {status}."
+                _log(f"{filename} failed: {detail}")
                 messagebox.showerror(
-                    "Tool crashed",
-                    f"{os.path.basename(target)} exited with error:\n\n{snippet}"
-                )
+                    "Toolkit tool failed", f"{filename}\n\n{detail}", parent=self)
+
+            watch_gui_child(self.after, child, on_ready=self.iconify, on_exit=closed)
+        except Exception as exc:
+            _log(f"Launch failed: {filename}: {exc}")
+            messagebox.showerror("Launch Error", f"Failed to start {filename}:\n\n{exc}", parent=self)
 
     def _launch_audio_suite(self):
         audio_root = _mcfg.get("audio_suite_path", "") or _ccfg.get("AUDIO_PREP_SUITE_PATH", "")

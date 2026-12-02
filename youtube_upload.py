@@ -58,6 +58,14 @@ import argparse
 import time
 from datetime import datetime
 import socket
+import re
+
+from cot_core.upload_identity import normal_path
+from cot_core.upload_journal import UploadJournal, UploadBlocked
+from cot_core.upload_review import (
+    UploadStopped, build_upload_review, check_upload_deadline, format_review, remaining_time,
+    staged_thumbnail, staged_upload, verify_review_rows,
+)
 
 # Force UTF-8 stdout on Windows
 import sys as _sys_utf8
@@ -75,15 +83,10 @@ try:
     import google_auth_httplib2
     import httplib2
     from googleapiclient.discovery import build
-    from googleapiclient.http import MediaFileUpload
+    from googleapiclient.http import MediaFileUpload, MediaIoBaseUpload
     from googleapiclient.errors import HttpError
-    from requests.exceptions import Timeout
-except ImportError:
-    print("ERROR: Google API libraries not installed.")
-    print("Run:")
-    print("  pip install google-auth google-auth-oauthlib google-auth-httplib2")
-    print("  pip install google-api-python-client")
-    sys.exit(1)
+except ImportError as exc:
+    raise ImportError("Google API libraries are missing. Install the Toolkit requirements before connecting.") from exc
 
 
 _ORIG_GETADDRINFO = None
@@ -118,7 +121,7 @@ if _SCRIPTS_DIR_DEFAULT not in _sys.path:
 
 try:
     import cot_config as _cfg
-    _cfg.load()
+    _cfg.load(gui_mode=True)  # importing a module must never launch an interactive wizard
 except ImportError:
     _cfg = None
 
@@ -162,118 +165,116 @@ def log(msg, also_print=True):
     if also_print:
         print(line)
     log_path = os.path.join(OUTPUT_DIR(), "upload_log.txt")
-    os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError as exc:
+        print(f"Upload diagnostic log is unavailable: {exc}", file=sys.stderr)
 
 
 # ------------------------------------------------------------
 # UPLOAD LOG — tracks uploaded videos across sessions
 # ------------------------------------------------------------
 
-def load_upload_log():
+def load_upload_log(path=None):
     """
     Load the upload log JSON.
-    Returns dict: { folder_name: { youtube_id, uploaded_at, title } }
+    Returns a preserved legacy mapping plus v2 _movies keyed by immutable movie_id.
     """
-    log(f"  UPLOAD_LOG: {UPLOAD_LOG()}")
-    if not os.path.isfile(UPLOAD_LOG()):
+    path = UPLOAD_LOG() if path is None else path
+    if not os.path.isfile(path):
         return {}
     try:
-        with open(UPLOAD_LOG(), "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+        with open(path, "r", encoding="utf-8") as f:
+            result = json.load(f)
+        if not isinstance(result, dict):
+            raise ValueError('Upload history is not a JSON object')
+        return result
+    except (OSError, ValueError) as exc:
+        raise RuntimeError('Cannot read upload history. To prevent duplicate uploads, '
+                           'repair or restore the history file before uploading: ' + str(exc)) from exc
 
 
-def save_upload_log(log_data):
+def save_upload_log(log_data, path=None):
     """Save the upload log JSON."""
-    os.makedirs(os.path.dirname(UPLOAD_LOG()), exist_ok=True)
-    with open(UPLOAD_LOG(), "w", encoding="utf-8") as f:
-        json.dump(log_data, f, indent=2, ensure_ascii=False)
+    from cot_core.upload_identity import _atomic_json
+    _atomic_json(path or UPLOAD_LOG(), log_data)
 
 
-def mark_uploaded(log_data, folder_name, youtube_id, title):
-    """Record a successful upload in the log."""
-    log_data[folder_name] = {
-        "youtube_id":   youtube_id,
-        "youtube_url":  f"https://youtu.be/{youtube_id}",
-        "title":        title,
-        "uploaded_at":  datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    }
-    save_upload_log(log_data)
+def mark_uploaded(log_data, folder_name, youtube_id, title, movie_id=None, movie_path=None, history_path=None):
+    """Record confirmed upload by stable draft ID AND exact MP4 association.
+
+    Legacy folder-only entries are preserved unmodified; new uploads never
+    overwrite them, even when another movie uses the same trip display name.
+    """
+    from cot_core.upload_identity import mark_movie_uploaded
+    mark_movie_uploaded(log_data, movie_id=movie_id, movie_path=movie_path,
+                        folder=folder_name, youtube_id=youtube_id, title=title)
+    save_upload_log(log_data, history_path)
 
 
 # ------------------------------------------------------------
 # OAUTH AUTHENTICATION
 # ------------------------------------------------------------
 
-def authenticate():
-    """
-    Authenticate with Google OAuth2.
-    - First run: opens browser for login, saves token.json
-    - Subsequent runs: loads token.json, refreshes if expired
-    Returns an authenticated YouTube API service object.
-    """
+def authenticate(*, cancel_event=None, deadline=None):
+    """Authenticate with bounded OAuth waits and a bounded HTTP transport."""
     _maybe_force_ipv4()
-    log(f"  CLIENT_SECRETS: {CLIENT_SECRETS()}")
-    if not os.path.isfile(CLIENT_SECRETS()):
-        print(f"\n  ERROR: client_secrets.json not found at:")
-        print(f"  {CLIENT_SECRETS()}")
-        print("\n  To fix:")
-        print("  1. Go to https://console.cloud.google.com")
-        print("  2. APIs & Services -> Credentials")
-        print("  3. Create OAuth 2.0 Client ID (Desktop app)")
-        print("  4. Download JSON and save as client_secrets.json")
-        print(f"  5. Place in: {SCRIPTS_DIR()}")
-        sys.exit(1)
-
+    check_upload_deadline(cancel_event, deadline)
+    secrets = CLIENT_SECRETS()
+    token_path = TOKEN_FILE()
+    if not os.path.isfile(secrets):
+        raise RuntimeError("Set the Google Desktop OAuth client_secrets.json in Settings before connecting.")
     creds = None
-
-    # Load existing token if available
-    log(f"  TOKEN_FILE: {TOKEN_FILE()}")
-    if os.path.isfile(TOKEN_FILE()):
+    if os.path.isfile(token_path):
         try:
-            creds = Credentials.from_authorized_user_file(TOKEN_FILE(), SCOPES)
-        except Exception:
-            creds = None
+            creds = Credentials.from_authorized_user_file(token_path, SCOPES)
+        except (OSError, ValueError):
+            pass
 
-    # Refresh or re-authenticate if needed
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
+            from google.auth.exceptions import RefreshError
+            def refresh_request(*args, **kwargs):
+                check_upload_deadline(cancel_event, deadline)
+                kwargs["timeout"] = remaining_time(deadline, 45)
+                return refresh_transport(*args, **kwargs)
+            refresh_transport = Request()
             try:
-                creds.refresh(Request())
-                log("  Token refreshed successfully.")
-            except Timeout as e:
-                log(f"  ERROR: Connection to Google API timed out during token refresh: {e}")
-                sys.exit(1)
-            except Exception: # Catch other exceptions
+                creds.refresh(refresh_request)
+            except RefreshError as exc:
+                if getattr(exc, "retryable", False):
+                    raise RuntimeError("Google token refresh failed temporarily. Try connecting again.") from exc
                 creds = None
+        check_upload_deadline(cancel_event, deadline)
+        if not creds or not creds.valid:
+            print("Finish Google authentication in your browser using the intended YouTube channel.")
+            flow = InstalledAppFlow.from_client_secrets_file(secrets, SCOPES)
+            auth_request = flow.oauth2session.request
 
-        if not creds:
-            print("\n  Opening browser for Google authentication...")
-            print("  Log in with the Google account linked to your YouTube channel.")
-            flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRETS(), SCOPES)
-            try:
-                creds = flow.run_local_server(port=0)
-            except Timeout as e:
-                log(f"  ERROR: Connection to Google API timed out during authentication flow: {e}")
-                sys.exit(1)
-            print("  Authentication successful.\n")
+            def bounded_oauth_request(*args, **kwargs):
+                check_upload_deadline(cancel_event, deadline)
+                kwargs["timeout"] = remaining_time(deadline, 45)
+                return auth_request(*args, **kwargs)
 
-        # Save token for future runs
-        token_dir = os.path.dirname(TOKEN_FILE())
-        if token_dir:
-            os.makedirs(token_dir, exist_ok=True)
-        with open(TOKEN_FILE(), "w") as f:
-            f.write(creds.to_json())
+            flow.oauth2session.request = bounded_oauth_request
+            creds = flow.run_local_server(port=0, timeout_seconds=remaining_time(deadline, 120))
+        check_upload_deadline(cancel_event, deadline)
+        from cot_core.upload_identity import _atomic_json
+        _atomic_json(token_path, json.loads(creds.to_json()))
 
-    try:
-        http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=60))
-        return build("youtube", "v3", http=http)
-    except Timeout as e:
-        log(f"  ERROR: Connection to YouTube API timed out while building service: {e}")
-        sys.exit(1)
+    http = google_auth_httplib2.AuthorizedHttp(creds, http=_youtube_http(remaining_time(deadline, 60)))
+    check_upload_deadline(cancel_event, deadline)
+    return build("youtube", "v3", http=http)
+
+
+def _youtube_http(timeout):
+    http = httplib2.Http(timeout=timeout)
+    # YouTube acknowledges resumable chunks with 308 and Range, without
+    # requiring a Location header. Leave other HTTP redirects enabled.
+    http.redirect_codes = http.redirect_codes - {308}
+    return http
 
 
 # ------------------------------------------------------------
@@ -291,13 +292,8 @@ def load_csv():
         print("  Run youtube_meta.py first to generate metadata.")
         return []
 
-    rows = []
-    with open(CSV_PATH(), "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            rows.append(row)
-
-    return rows
+    from cot_core.upload_identity import ensure_movie_ids
+    return ensure_movie_ids(CSV_PATH())
 
 
 # ------------------------------------------------------------
@@ -305,19 +301,10 @@ def load_csv():
 # ------------------------------------------------------------
 
 def get_upload_video(row):
-    """
-    Choose which video file to upload.
-    Priority: video_file_music > video_file_silent
-    Returns (path, is_music) or (None, False) if neither exists.
-    """
-    music  = row.get("video_file_music", "").strip()
-    silent = row.get("video_file_silent", "").strip()
-
-    if music and os.path.isfile(music):
-        return music, True
-    if silent and os.path.isfile(silent):
-        return silent, False
-    return None, False
+    """Resolve legacy alternatives with the same rule used by review."""
+    from cot_core.upload_selection import upload_movie
+    path = upload_movie(row)
+    return path or None, bool(path and normal_path(row.get("video_file_music")) == normal_path(path))
 
 
 # ------------------------------------------------------------
@@ -325,19 +312,10 @@ def get_upload_video(row):
 # ------------------------------------------------------------
 
 def format_tags(tags_str):
-    """
-    Convert comma-separated tags string to a list for the API.
-    YouTube accepts up to 500 characters total for tags.
-    """
-    tags = [t.strip() for t in tags_str.split(",") if t.strip()]
-    # Enforce YouTube 500 char limit
-    result = []
-    total  = 0
-    for tag in tags:
-        if total + len(tag) + 1 <= 500:
-            result.append(tag)
-            total += len(tag) + 1
-    return result
+    """Reject over-limit tags instead of silently omitting some at upload time."""
+    from cot_core.metadata_validation import parse_tags, validate_metadata_fields
+    validate_metadata_fields("Tag validation", "", tags_str)
+    return parse_tags(tags_str)
 
 
 # ------------------------------------------------------------
@@ -367,120 +345,49 @@ CATEGORY_NAMES = {
 # UPLOAD FUNCTIONS
 # ------------------------------------------------------------
 
-def upload_video(youtube, row, dry_run=False):
-    """
-    Upload a single video to YouTube with all metadata.
-    Returns youtube_id on success, None on failure or skip.
+def _upload_body(row):
+    from cot_core.metadata_validation import validate_metadata_fields
+    from cot_core.upload_options import yes_no
 
-    Args:
-        youtube:  Authenticated YouTube API service
-        row:      CSV row dict with all metadata fields
-        dry_run:  If True, print what would happen but don't upload
-    """
-    folder_name = row.get("folder_name", "").strip()
-    title       = row.get("title", "").strip()
-    description = row.get("description", "").strip()
-    tags_str    = row.get("tags", "").strip()
-    category    = row.get("category", "19").strip()
-    privacy     = row.get("privacy", "private").strip()
-    kids        = row.get("made_for_kids", "yes").strip().lower() == "yes"
-    thumbnail   = row.get("thumbnail", "").strip()
-
-    # Get video file
-    video_path, is_music = get_upload_video(row)
-    if not video_path:
-        log(f"  SKIP: No video file found for '{folder_name}'")
-        return None
-
-    tags = format_tags(tags_str)
-
-    if dry_run:
-        music_tag = "[MUSIC]" if is_music else "[SILENT]"
-        print(f"\n  DRY RUN: {folder_name}")
-        print(f"  Video    : {os.path.basename(video_path)} {music_tag}")
-        print(f"  Title    : {title}")
-        print(f"  Privacy  : {privacy}")
-        print(f"  Category : {CATEGORY_NAMES.get(category, category)}")
-        print(f"  Kids     : {kids}")
-        print(f"  Tags     : {len(tags)} tags")
-        print(f"  Thumbnail: {os.path.basename(thumbnail) if thumbnail else 'none'}")
-        return "DRY_RUN"
-
-    # ── Build request body ────────────────────────────────────
-    body = {
-        "snippet": {
-            "title":       title[:100],     # YouTube title limit
-            "description": description,
-            "tags":        tags,
-            "categoryId":  category,
-        },
+    title, description, tags = validate_metadata_fields(row.get("title"), row.get("description"), row.get("tags"))
+    return {
+        "snippet": {"title": title, "description": description, "tags": format_tags(tags),
+                    "categoryId": row["category"]},
         "status": {
-            "privacyStatus":          privacy,
-            "selfDeclaredMadeForKids": kids,
-            "license":                row.get("license", "youtube"),
-        }
+            "privacyStatus": row["privacy"], "selfDeclaredMadeForKids": yes_no(row["made_for_kids"]),
+            "license": row["license"], "containsSyntheticMedia": yes_no(row["contains_synthetic_media"]),
+            "embeddable": yes_no(row["embeddable"]), "publicStatsViewable": yes_no(row["public_stats"]),
+        },
+        "paidProductPlacementDetails": {"hasPaidProductPlacement": yes_no(row["paid_promotion"])},
     }
 
-    # ── Upload video ──────────────────────────────────────────
-    log(f"  Uploading: {title[:60]}...")
-    log(f"  File: {os.path.basename(video_path)}")
 
-    media = MediaFileUpload(
-        video_path,
-        mimetype="video/mp4",
-        resumable=True,
-        chunksize=1024 * 1024 * 8   # 8MB chunks
-    )
-
+def _send_reviewed_movie(youtube, body, stream, *, cancel_event, deadline, progress=None):
+    """Send a verified stream once. On ambiguous failure the durable intent remains pending."""
+    media = MediaIoBaseUpload(stream, mimetype="video/mp4", resumable=True, chunksize=8 * 1024 * 1024)
+    check_upload_deadline(cancel_event, deadline)
     request = youtube.videos().insert(
-        part="snippet,status",
-        body=body,
-        media_body=media
-    )
-
-    # ── Resumable upload with progress ───────────────────────
-    youtube_id = None
-    response   = None
-
+        part="snippet,status,paidProductPlacementDetails", body=body, media_body=media)
+    response = None
     while response is None:
-        try:
-            status, response = request.next_chunk()
-            if status:
-                pct = int(status.progress() * 100)
-                print(f"  Upload progress: {pct}%", end="\r")
-        except Timeout as e:
-            log(f"  ERROR: Connection to YouTube API timed out during video upload: {e}")
-            return None
-        except HttpError as e:
-            if e.resp.status in (500, 502, 503, 504):
-                # Transient server error — wait and retry
-                log(f"  Server error {e.resp.status} — retrying in 10s...")
-                time.sleep(10)
-            else:
-                log(f"  ERROR uploading '{folder_name}': {e}")
-                return None
-
-    youtube_id = response.get("id")
-    print()   # Clear progress line
-    log(f"  Uploaded: https://youtu.be/{youtube_id}")
-
-    # ── Upload thumbnail ──────────────────────────────────────
-    if thumbnail and os.path.isfile(thumbnail):
-        try:
-            log(f"  Setting thumbnail: {os.path.basename(thumbnail)}")
-            youtube.thumbnails().set(
-                videoId=youtube_id,
-                media_body=MediaFileUpload(thumbnail)
-            ).execute()
-            log("  Thumbnail set.")
-        except Timeout as e:
-            log(f"  WARNING: Connection to YouTube API timed out during thumbnail upload: {e}")
-            # Non-fatal — video still uploaded successfully
-        except HttpError as e:
-            log(f"  WARNING: Thumbnail upload failed: {e}")
-            # Non-fatal — video still uploaded successfully
-
+        check_upload_deadline(cancel_event, deadline)
+        status, response = request.next_chunk(num_retries=0)
+        if status and progress:
+            progress(f"Upload progress: {int(status.progress() * 100)}%")
+    youtube_id = response.get("id") if isinstance(response, dict) else None
+    if not youtube_id:
+        raise RuntimeError("YouTube returned no video ID. Check YouTube Studio before reconciling this attempt.")
     return youtube_id
+
+
+def _set_uploaded_thumbnail(youtube, youtube_id, thumbnail):
+    from cot_core.thumbnail_upload import youtube_thumbnail_file
+    with youtube_thumbnail_file(thumbnail) as path:
+        preview = MediaFileUpload(path)
+        try:
+            youtube.thumbnails().set(videoId=youtube_id, media_body=preview).execute(num_retries=0)
+        finally:
+            preview.stream().close()
 
 
 # ------------------------------------------------------------
@@ -541,10 +448,12 @@ class QuotaTracker:
     This is an estimate — actual usage may vary slightly.
     """
     def __init__(self):
-        self.used = 0
+        today = datetime.now().strftime("%Y-%m-%d")
+        self.used = int(load_quota_log().get(today, {}).get("units_used", 0))
 
     def charge(self, units):
         self.used += units
+        record_quota(units)
 
     def remaining(self):
         return DAILY_QUOTA - self.used
@@ -554,7 +463,7 @@ class QuotaTracker:
         return self.remaining() >= cost + QUOTA_SAFETY_BUFFER
 
     def report(self):
-        return (f"  Quota used this session: ~{self.used} units | "
+        return (f"  Estimated quota used today: ~{self.used} units | "
                 f"Remaining: ~{self.remaining()} of {DAILY_QUOTA}")
 
 
@@ -562,156 +471,184 @@ class QuotaTracker:
 # MAIN UPLOAD LOOP
 # ------------------------------------------------------------
 
-def run_uploads(dry_run=False):
-    show_quota_status()
-    """
-    Main upload loop.
-    - Loads CSV and upload log
-    - Skips already uploaded and missing video files
-    - Stops gracefully when quota is near limit
-    - Saves progress after each upload
-    """
-    rows       = load_csv()
-    upload_log = load_upload_log()
-    quota      = QuotaTracker()
+AUTH_SECONDS = 180
+UPLOAD_SESSION_SECONDS = 60 * 60
 
-    if not rows:
-        return
 
-    # ── Filter pending rows ───────────────────────────────────
-    pending = []
-    for row in rows:
-        folder_name = row.get("folder_name", "").strip()
-        if folder_name in upload_log:
-            continue    # Already uploaded
-        video_path, _ = get_upload_video(row)
-        if not video_path:
-            continue    # No video file
-        pending.append(row)
+def _configuration_for_review():
+    if _cfg is not None:
+        _cfg.load(gui_mode=True)
+    return normal_path(CSV_PATH()), normal_path(UPLOAD_LOG()), str(_c("YT_CHANNEL_ID") or "").strip()
 
-    total = len(pending)
 
-    if total == 0:
-        print("\n  Nothing to upload — all rows already uploaded or missing video files.")
-        return
+def _authenticated_channel(service, configured_channel, *, cancel_event=None, deadline=None):
+    check_upload_deadline(cancel_event, deadline)
+    result = service.channels().list(part="id,snippet", mine=True, maxResults=2).execute(num_retries=0)
+    check_upload_deadline(cancel_event, deadline)
+    items = result.get("items", [])
+    if len(items) != 1 or result.get("nextPageToken") or not items[0].get("id"):
+        raise ValueError("This OAuth login does not identify exactly one YouTube channel. Reconnect the intended channel.")
+    channel = items[0]
+    if configured_channel and channel["id"] != configured_channel:
+        raise ValueError("The signed-in channel differs from Settings. Reconnect the intended channel.")
+    return channel["id"], (channel.get("snippet") or {}).get("title") or channel["id"]
 
-    print(f"\n  {len(rows)} rows in CSV | {total} pending upload\n")
 
+def prepare_upload_review(*, dry_run=False, selected_movies=None, privacy_override=None,
+                          upload_options=None, shown_rows=None, cancel_event=None):
+    """Prepare the evidence the GUI or CLI shows immediately before approval."""
+    csv_path, history_path, configured_channel = _configuration_for_review()
+    deadline = time.monotonic() + AUTH_SECONDS
+    auth = None
+    channel_id = channel_title = ""
+    if not dry_run:
+        auth = authenticate(cancel_event=cancel_event, deadline=deadline)
+        channel_id, channel_title = _authenticated_channel(
+            auth, configured_channel, cancel_event=cancel_event, deadline=deadline)
+    review = build_upload_review(
+        csv_path=csv_path, history_path=history_path, history=load_upload_log(history_path),
+        selections=selected_movies, visibility=privacy_override, upload_options=upload_options,
+        paid_default=_c("YT_PAID_PROMO", False), channel_id=channel_id, channel_title=channel_title,
+        configured_channel=configured_channel, shown_rows=shown_rows,
+        cancel_event=cancel_event, deadline=time.monotonic() + UPLOAD_SESSION_SECONDS,
+    )
+    return review, auth
+
+
+def _review_matches_configuration(review):
+    if _configuration_for_review() != (review.csv_path, review.history_path, review.configured_channel):
+        raise ValueError("The metadata, upload history or channel setting changed. Review again.")
+
+
+def run_uploads(dry_run=False, *, selected_movies=None, privacy_override=None, upload_options=None,
+                cancel_event=None, approved_review=None, service=None, progress=None):
+    """Execute only a reviewed manifest, with a durable record before any remote mutation."""
+    if dry_run and approved_review is None:
+        approved_review, _ = prepare_upload_review(
+            dry_run=True, selected_movies=selected_movies, privacy_override=privacy_override,
+            upload_options=upload_options, cancel_event=cancel_event)
+    if approved_review is None:
+        raise ValueError("Review the exact files, metadata and YouTube channel before sending.")
+    review = approved_review
+    result = {"uploaded": [], "failed": [], "warnings": [], "dry_run": dry_run,
+              "previewed": 0, "quota_stopped": False, "stopped": False, "total_selected": len(review.movies)}
+    _review_matches_configuration(review)
     if dry_run:
-        print("  ── DRY RUN MODE — no actual uploads ──\n")
+        print(format_review(review))
+        result["previewed"] = len(review.movies)
+        return result
+    if not review.channel_id:
+        raise ValueError("An offline preview cannot authorize an upload. Review with the intended channel connected.")
 
-    # ── Upload each pending row ───────────────────────────────
-    youtube    = None if dry_run else authenticate()
-    done       = 0
-    skipped    = 0
-    quota_stop = False
+    deadline = time.monotonic() + UPLOAD_SESSION_SECONDS
+    if service is None:
+        service = authenticate(cancel_event=cancel_event, deadline=deadline)
+    channel_id, _ = _authenticated_channel(
+        service, review.configured_channel, cancel_event=cancel_event, deadline=deadline)
+    if channel_id != review.channel_id:
+        raise ValueError("YouTube is signed in to a different channel. No upload started.")
 
-    for i, row in enumerate(pending, 1):
-        folder_name  = row.get("folder_name", "").strip()
-        title        = row.get("title", "")[:60]
-        thumbnail    = row.get("thumbnail", "").strip()
-        has_thumb    = bool(thumbnail and os.path.isfile(thumbnail))
+    journal = UploadJournal()
+    with journal.exclusive():
+        quota = QuotaTracker()
+        verify_review_rows(review, load_upload_log(review.history_path))
+        for index, movie in enumerate(review.movies):
+            row = movie.row
+            failure = {"folder": row["folder_name"], "title": row["title"]}
+            if cancel_event is not None and cancel_event.is_set():
+                result["stopped"] = True
+                break
+            use_thumbnail = bool(movie.thumbnail_sha256)
+            if not quota.can_upload(with_thumbnail=use_thumbnail):
+                result["quota_stopped"] = True
+                break
+            if progress:
+                progress(f"Preparing {movie.path}")
+            attempt = youtube_id = None
+            try:
+                with staged_upload(movie, cancel_event=cancel_event, deadline=deadline) as data:
+                    _review_matches_configuration(review)
+                    history = load_upload_log(review.history_path)
+                    verify_review_rows(review, history, movies=(movie,))
+                    body = _upload_body(row)
+                    check_upload_deadline(cancel_event, deadline)
+                    attempt = journal.begin(review, movie)
+                    youtube_id = _send_reviewed_movie(
+                        service, body, data, cancel_event=cancel_event, deadline=deadline, progress=progress)
+                    journal.confirmed(attempt, youtube_id)
+                result["uploaded"].append({**failure, "youtube_id": youtube_id, "url": f"https://youtu.be/{youtube_id}"})
+                mark_uploaded(history, row["folder_name"], youtube_id, row["title"], movie.movie_id,
+                              movie.path, review.history_path)
+                journal.finish(attempt)
+            except Exception as exc:
+                if youtube_id and not any(item["youtube_id"] == youtube_id for item in result["uploaded"]):
+                    result["uploaded"].append({**failure, "youtube_id": youtube_id, "url": f"https://youtu.be/{youtube_id}"})
+                detail = str(exc)
+                if attempt:
+                    detail = f"Attempt {attempt[:12]} requires reconciliation. Do not retry this asset. {detail}"
+                result["failed"].append({**failure, "reason": detail})
+                result["stopped"] = isinstance(exc, UploadStopped)
+                # An unresolved accepted/indeterminate outcome must be visible before any other send.
+                break
+            quota.charge(UNITS_PER_UPLOAD)
+            if use_thumbnail:
+                try:
+                    check_upload_deadline(cancel_event, deadline)
+                    with staged_thumbnail(movie, cancel_event=cancel_event, deadline=deadline) as thumbnail:
+                        _set_uploaded_thumbnail(service, youtube_id, thumbnail)
+                    quota.charge(UNITS_PER_THUMBNAIL)
+                except Exception as exc:
+                    result["warnings"].append(f"Video {youtube_id} was saved. Thumbnail was not confirmed: {exc}")
+            if cancel_event is not None and cancel_event.is_set():
+                result["stopped"] = True
+                break
+            if index + 1 < len(review.movies) and UPLOAD_DELAY:
+                if cancel_event is None:
+                    time.sleep(UPLOAD_DELAY)
+                elif cancel_event.wait(UPLOAD_DELAY):
+                    result["stopped"] = True
+                    break
+    return result
 
-        print(f"\n  [{i}/{total}] {folder_name}")
 
-        # Quota check
-        if not dry_run and not quota.can_upload(with_thumbnail=has_thumb):
-            print(f"\n  QUOTA LIMIT REACHED — stopping for today.")
-            print(f"  {quota.report()}")
-            print(f"  {total - done - skipped} videos remaining — resume tomorrow.")
-            quota_stop = True
-            break
-
-        # Upload
-        youtube_id = upload_video(youtube, row, dry_run=dry_run)
-
-        if youtube_id and youtube_id != "DRY_RUN":
-            mark_uploaded(upload_log, folder_name, youtube_id, title)
-            quota.charge(UNITS_PER_UPLOAD + (UNITS_PER_THUMBNAIL if has_thumb else 0))
-            done += 1
-            time.sleep(UPLOAD_DELAY)
-        elif youtube_id == "DRY_RUN":
-            done += 1
-        else:
-            skipped += 1
-
-    # ── Summary ───────────────────────────────────────────────
-    print(f"\n{'='*60}")
-    if dry_run:
-        print(f"  DRY RUN complete. {done} would be uploaded, {skipped} skipped.")
-    else:
-        print(f"  Upload session complete.")
-        print(f"  Uploaded : {done}")
-        print(f"  Skipped  : {skipped}")
-        if not quota_stop:
-            print(f"  All pending videos uploaded.")
-        print(f"  {quota.report()}")
-    print(f"{'='*60}\n")
+def list_upload_reconciliations():
+    return UploadJournal().outstanding()
 
 
-# ------------------------------------------------------------
-# METADATA PUSH — update live video without re-uploading
-# ------------------------------------------------------------
-
-def push_metadata_update(youtube_id, title, description, tags,
-                         privacy=None, category="19"):
-    """
-    Push updated metadata to an already-uploaded YouTube video.
-    Does NOT re-upload the video — only updates text fields.
-    Cost: ~50 units (vs 1,600 for a full upload).
-
-    Args:
-        youtube_id:  YouTube video ID (e.g. 'dQw4w9WgXcQ')
-        title:       New title (max 100 chars)
-        description: New description
-        tags:        Comma-separated tags string or list
-        privacy:     'public' / 'private' / 'unlisted' or None to leave unchanged
-        category:    YouTube category ID (default 19 = Travel & Events)
-
-    Returns:
-        True on success, False on failure
-    """
-    try:
-        youtube = authenticate()
-
-        # Convert tags string to list if needed
-        if isinstance(tags, str):
-            tags_list = [t.strip() for t in tags.split(",") if t.strip()]
-        else:
-            tags_list = tags
-
-        # Build update body — snippet contains text fields
-        body = {
-            "id": youtube_id,
-            "snippet": {
-                "title":       title[:100],
-                "description": description,
-                "tags":        tags_list,
-                "categoryId":  category,
-            }
-        }
-
-        # Add status update only if privacy change requested
-        if privacy:
-            body["status"] = {"privacyStatus": privacy}
-            parts = "snippet,status"
-        else:
-            parts = "snippet"
-
-        youtube.videos().update(
-            part=parts,
-            body=body
-        ).execute()
-
-        log(f"  Metadata updated: https://youtu.be/{youtube_id}")
-        return True
-
-    except HttpError as e:
-        log(f"  ERROR updating metadata for {youtube_id}: {e}")
-        return False
-    except Exception as e:
-        log(f"  ERROR: {e}")
-        return False
+def reconcile_upload(attempt_id, *, youtube_id=None, confirmed_absent=False,
+                     cancel_event=None):
+    """Resolve an intent after verifying the exact video or checking Studio."""
+    if bool(youtube_id) == bool(confirmed_absent):
+        raise ValueError("Supply a YouTube video ID or explicitly confirm that Studio shows no upload.")
+    journal = UploadJournal()
+    deadline = time.monotonic() + AUTH_SECONDS
+    configured_channel = _configuration_for_review()[2]
+    service = authenticate(cancel_event=cancel_event, deadline=deadline)
+    channel, _ = _authenticated_channel(
+        service, configured_channel, cancel_event=cancel_event, deadline=deadline)
+    with journal.exclusive():
+        attempt = next((row for row in journal.outstanding() if row["attempt"] == attempt_id), None)
+        if attempt is None or attempt["channel"] != channel:
+            raise UploadBlocked("This unresolved attempt does not belong to the authenticated channel.")
+        if confirmed_absent:
+            journal.finish(attempt_id, no_upload=True)
+            return
+        youtube_id = youtube_id.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", youtube_id):
+            raise ValueError("Enter the 11-character ID of the exact video in YouTube Studio.")
+        if attempt["youtube_id"] and youtube_id != attempt["youtube_id"]:
+            raise ValueError("The selected video ID does not match the confirmed YouTube receipt.")
+        result = service.videos().list(part="snippet", id=youtube_id).execute(num_retries=0)
+        check_upload_deadline(cancel_event, deadline)
+        if not any(item.get("id") == youtube_id and (item.get("snippet") or {}).get("channelId") == channel
+                   for item in result.get("items", [])):
+            raise ValueError("YouTube did not confirm that video ID on the expected channel.")
+        if attempt["state"] == "pending":
+            journal.confirmed(attempt_id, youtube_id)
+        history_path = attempt["history_path"]
+        mark_uploaded(load_upload_log(history_path), attempt["folder"], youtube_id, attempt["title"],
+                      attempt["movie_id"], attempt["movie_path"], history_path)
+        journal.finish(attempt_id)
 
 
 # ------------------------------------------------------------
@@ -726,7 +663,7 @@ def fetch_live_metadata(youtube, youtube_id):
     """
     try:
         response = youtube.videos().list(
-            part="snippet,status",
+            part="snippet,status,paidProductPlacementDetails",
             id=youtube_id
         ).execute()
 
@@ -804,28 +741,21 @@ def show_status():
     print(f"\n  {'FOLDER':<40} {'STATUS':<12} {'YOUTUBE ID'}")
     print(f"  {'─'*40} {'─'*12} {'─'*15}")
 
-    for row in rows:
-        folder_name = row.get("folder_name", "").strip()
-        title       = row.get("title", "")[:35]
-        video_path, is_music = get_upload_video(row)
-
-        if folder_name in upload_log:
-            yt_id  = upload_log[folder_name]["youtube_id"]
-            status = "UPLOADED"
-        elif not video_path:
-            status = "NO VIDEO"
-            yt_id  = ""
-        else:
-            status = "pending"
-            yt_id  = ""
-
-        music_tag = " [M]" if is_music else ""
-        print(f"  {(folder_name + music_tag):<40} {status:<12} {yt_id}")
-
-    uploaded = len([r for r in rows if r.get("folder_name","").strip() in upload_log])
-    pending  = len([r for r in rows if r.get("folder_name","").strip() not in upload_log])
-    print(f"\n  Total: {len(rows)} | Uploaded: {uploaded} | Pending: {pending}\n")
-
+    from cot_core.upload_selection import draft_upload_statuses
+    statuses = draft_upload_statuses(CSV_PATH(), upload_log)
+    for item in statuses:
+        folder_name = item["folder"]
+        movie_path = item["movie"]
+        tag = " [M]" if str(movie_path).lower().endswith("_music.mp4") else ""
+        state = ("UPLOADED" if item["status"].startswith("Already uploaded") else
+                 "READY" if item["ready"] else "REVIEW")
+        print(f"  {(folder_name + tag):<40} {state:<12} {item.get('youtube_id', '')}")
+        if state == "REVIEW":
+            print("     " + item["status"])
+    total = len(statuses)
+    uploaded = sum(1 for item in statuses if item["status"].startswith("Already uploaded"))
+    pending = sum(1 for item in statuses if item["ready"])
+    print(f"\n  Total: {total} | Uploaded confirmed: {uploaded} | Ready: {pending} | Needs attention: {total-uploaded-pending}\n")
 
 # ------------------------------------------------------------
 # MAIN
@@ -853,12 +783,13 @@ def main():
     print("  U. Upload pending videos")
     print("  S. Show upload status")
     print("  D. Dry run — preview without uploading")
+    print("  R. Reconcile an earlier upload")
     print("  Q. Quit")
     print()
 
     while True:
         choice = input("  Choice: ").strip().upper()
-        if choice in ("U", "S", "D", "Q"):
+        if choice in ("U", "S", "D", "R", "Q"):
             break
         print("  Invalid choice.")
 
@@ -869,29 +800,68 @@ def main():
         show_status()
     elif choice == "D":
         run_uploads(dry_run=True)
+    elif choice == "R":
+        _reconcile_cli()
     elif choice == "U":
-        # Confirm before uploading
-        rows       = load_csv()
-        upload_log = load_upload_log()
-        pending    = [r for r in rows
-                      if r.get("folder_name","").strip() not in upload_log
-                      and get_upload_video(r)[0] is not None]
-
-        if not pending:
-            print("\n  Nothing pending — all videos already uploaded.")
+        from cot_core.upload_selection import pending_items
+        items = pending_items(CSV_PATH(), load_upload_log())
+        if not items:
+            print("No eligible movies. Review Upload Status before retrying.")
             return
-
-        print(f"\n  {len(pending)} video(s) ready to upload.")
-        print("  YouTube free quota allows ~6 videos per day.")
-        print()
-        confirm = input("  Proceed? Y/N: ").strip().upper()
-        if confirm == "Y":
-            run_uploads(dry_run=False)
+        for index, item in enumerate(items, 1):
+            print(f"  {index}. {item['movie']} | {item['title']}")
+        raw = input("Choose movie numbers separated by commas, or type ALL: ").strip()
+        if raw.upper() == "ALL":
+            paths = [item["movie"] for item in items]
         else:
-            print("  Cancelled.")
+            try:
+                indices = [int(value.strip()) for value in raw.split(",")]
+                if any(index < 1 or index > len(items) for index in indices):
+                    raise ValueError()
+                paths = [items[index - 1]["movie"] for index in indices]
+            except ValueError:
+                print("Invalid movie numbers. Nothing uploaded.")
+                return
+        expected_rows = {normal_path(item["movie"]): item["row"] for item in items}
+        review, service = prepare_upload_review(selected_movies=paths, shown_rows=expected_rows)
+        print(format_review(review))
+        if input(f"Type UPLOAD to approve these {len(review.movies)} exact movie(s): ").strip() == "UPLOAD":
+            results = run_uploads(approved_review=review, service=service, progress=print)
+            for item in results["uploaded"]:
+                print(f"Uploaded: {item['title']} | {item['url']}")
+            for item in results["failed"]:
+                print(f"Review required: {item['title']} | {item['reason']}")
+            for warning in results["warnings"]:
+                print(warning)
+            if results["quota_stopped"]:
+                print("Quota limit stopped the remaining uploads.")
+        else:
+            print("Cancelled without uploading.")
+
+
+def _reconcile_cli():
+    entries = list_upload_reconciliations()
+    if not entries:
+        print("No unresolved upload attempts.")
+        return
+    for index, item in enumerate(entries, 1):
+        print(f"{index}. {item['created']} | {item['channel']} | {item['movie_path']} | "
+              f"{item['youtube_id'] or 'Outcome unknown'}")
+    raw = input("Enter the attempt number after checking the exact movie in YouTube Studio: ").strip()
+    if not raw.isdigit() or not 1 <= int(raw) <= len(entries):
+        print("No attempt was changed.")
+        return
+    entry = entries[int(raw) - 1]
+    video = input("Type the exact video ID, or type NO UPLOAD if Studio confirms it is absent: ").strip()
+    if video == "NO UPLOAD":
+        reconcile_upload(entry["attempt"], confirmed_absent=True)
+    elif video:
+        reconcile_upload(entry["attempt"], youtube_id=video)
 
 
 if __name__ == "__main__":
+    if _cfg is not None and not os.path.isfile(_cfg.CONFIG_PATH):
+        _cfg.load(gui_mode=False)
     main()
 
 
@@ -899,111 +869,134 @@ if __name__ == "__main__":
 # LIVE METADATA — fetch and push to YouTube
 # ------------------------------------------------------------
 
-def get_live_video_metadata(youtube, youtube_id):
-    """
-    Fetch current title, description, tags, privacy, and category
-    for a live video by its YouTube ID.
-    Returns dict or None on failure.
-    Used by UC6 (View & Edit Live Metadata).
-    """
+def _live_saved_values(item):
+    snippet = item.get("snippet") or {}
+    status = item.get("status") or {}
+    return {
+        "youtube_id": item.get("id", ""),
+        "title": snippet.get("title", ""),
+        "description": snippet.get("description", ""),
+        "tags": ", ".join(snippet.get("tags", [])),
+        "category": snippet.get("categoryId", "19"),
+        "privacy": status.get("privacyStatus", "private"),
+        "published_at": snippet.get("publishedAt", "")[:10],
+        "made_for_kids": status.get("selfDeclaredMadeForKids", False),
+        "license": status.get("license", "youtube"),
+        "embeddable": status.get("embeddable", True),
+        "contains_synthetic_media": status.get("containsSyntheticMedia", False),
+        "paid_promotion": (item.get("paidProductPlacementDetails") or {}).get("hasPaidProductPlacement"),
+        "public_stats": status.get("publicStatsViewable", True),
+        "default_language": snippet.get("defaultLanguage", "en"),
+        "audio_language": snippet.get("defaultAudioLanguage", "en"),
+    }
+
+
+def _read_live_item(youtube, youtube_id, budget):
+    request = youtube.videos().list(part="snippet,status,paidProductPlacementDetails", id=youtube_id)
+    items = budget.read(request, attempts=2).get("items", [])
+    return next((item for item in items if item.get("id") == youtube_id), None)
+
+
+def get_live_video_metadata(youtube, youtube_id, *, budget=None):
+    """Read one exact live video, allowing a calling screen to cancel the request sequence."""
+    from cot_core.youtube_requests import RequestBudget
     try:
-        response = youtube.videos().list(
-            part="snippet,status",
-            id=youtube_id
-        ).execute()
-
-        items = response.get("items", [])
-        if not items:
-            return None
-
-        snippet = items[0]["snippet"]
-        status  = items[0]["status"]
-
-        return {
-            "youtube_id":         youtube_id,
-            "title":              snippet.get("title", ""),
-            "description":        snippet.get("description", ""),
-            "tags":               ", ".join(snippet.get("tags", [])),
-            "category":           snippet.get("categoryId", "19"),
-            "privacy":            status.get("privacyStatus", "private"),
-            "published_at":       snippet.get("publishedAt", "")[:10],
-            "made_for_kids":      status.get("selfDeclaredMadeForKids", False),
-            "license":            status.get("license", "youtube"),
-            "embeddable":         status.get("embeddable", True),
-            "public_stats":       status.get("publicStatsViewable", True),
-            "default_language":   snippet.get("defaultLanguage", "en"),
-            "audio_language":     snippet.get("defaultAudioLanguage", "en"),
-        }
-
-    except HttpError as e:
-        log(f"  ERROR fetching metadata for {youtube_id}: {e}")
+        item = _read_live_item(youtube, youtube_id, budget or RequestBudget.start(90))
+        return _live_saved_values(item) if item else None
+    except HttpError as exc:
+        if budget is not None:
+            raise
+        log(f"  ERROR fetching metadata for {youtube_id}: {exc}")
         return None
 
 
 def push_metadata_update(youtube, youtube_id, title, description, tags_str,
-                         privacy=None, category="19",
-                         made_for_kids=False, license="youtube",
-                         embeddable=True, public_stats=True,
-                         default_language="en", audio_language="en",
-                         paid_promo=False):
-    """
-    Push updated title, description, and tags to a live YouTube video.
-    Does NOT re-upload the video — only updates metadata.
-    Cost: ~50 API units (very cheap vs 1600 for upload).
+                         privacy=None, category=None, made_for_kids=None, license=None,
+                         embeddable=None, public_stats=None, default_language=None,
+                         audio_language=None, paid_promo=None, contains_synthetic_media=None,
+                         raise_errors=False, *, changed=None, expected=None,
+                         expected_channel_id=None, budget=None):
+    """Send only approved changes and preserve unrelated current live fields."""
+    from cot_core.live_save_verification import format_mismatches, mismatched_fields
+    from cot_core.metadata_validation import validate_metadata_fields, parse_tags
+    from cot_core.youtube_requests import (
+        IndeterminateYouTubeUpdate, RequestBudget, mutation_may_have_succeeded,
+    )
 
-    Args:
-        youtube:     Authenticated YouTube API service
-        youtube_id:  YouTube video ID to update
-        title:       New title (max 100 chars)
-        description: New description
-        tags_str:    Comma-separated tags string
-        privacy:     Optional — public/private/unlisted. None = keep existing.
-        category:    YouTube category ID (default 19 = Travel & Events)
-
-    Returns True on success, False on failure.
-    """
+    budget = budget or RequestBudget.start(150)
+    edits = {"title", "description", "tags"} if changed is None else set(changed)
     try:
-        # First fetch existing snippet to preserve fields we're not changing
-        existing = get_live_video_metadata(youtube, youtube_id)
-        if not existing:
-            log(f"  ERROR: Could not fetch existing metadata for {youtube_id}")
-            return False
+        current = _read_live_item(youtube, youtube_id, budget)
+        if current is None:
+            raise ValueError(f"Video {youtube_id} was not returned by YouTube. Nothing was sent.")
+        old_snippet = current.get("snippet", {})
+        old_status = current.get("status", {})
+        if expected_channel_id and old_snippet.get("channelId") != expected_channel_id:
+            raise PermissionError("This video does not belong to the selected channel.")
+        if expected is not None:
+            conflicts = mismatched_fields(_live_saved_values(current), expected, edits)
+            if conflicts:
+                raise ValueError("Changed on YouTube since review: " + format_mismatches(conflicts) +
+                                 ". Refresh the selected video before saving.")
 
-        tags = [t.strip() for t in tags_str.split(",") if t.strip()]
+        body = {"id": youtube_id}
+        parts = []
+        text_edits = edits & {"title", "description", "tags"}
+        if text_edits or any(value is not None for value in (category, default_language, audio_language)):
+            snippet = {key: old_snippet[key] for key in (
+                "title", "description", "tags", "categoryId", "defaultLanguage", "defaultAudioLanguage")
+                if key in old_snippet}
+            if text_edits:
+                new_title, new_description, new_tags = validate_metadata_fields(
+                    title if "title" in edits else snippet.get("title", ""),
+                    description if "description" in edits else snippet.get("description", ""),
+                    tags_str if "tags" in edits else ", ".join(snippet.get("tags", [])))
+                values = {"title": new_title, "description": new_description, "tags": parse_tags(new_tags)}
+                snippet.update({key: values[key] for key in text_edits})
+            snippet["categoryId"] = str(category) if category is not None else snippet.get("categoryId", "19")
+            if default_language is not None:
+                snippet["defaultLanguage"] = default_language
+            if audio_language is not None:
+                snippet["defaultAudioLanguage"] = audio_language
+            body["snippet"] = snippet
+            parts.append("snippet")
 
-        # Resolve privacy — use passed value or fall back to existing
-        resolved_privacy = privacy if privacy else (existing.get("privacy") or "private")
-
-        body = {
-            "id": youtube_id,
-            "snippet": {
-                "title":                title[:100],
-                "description":          description,
-                "tags":                 tags,
-                "categoryId":           category,
-                "defaultLanguage":      default_language,
-                "defaultAudioLanguage": audio_language,
-            },
-            "status": {
-                "privacyStatus":              resolved_privacy,
-                "selfDeclaredMadeForKids":    made_for_kids,
-                "license":                    license,
-                "embeddable":                 embeddable,
-                "publicStatsViewable":        public_stats,
-                "containsSyntheticMedia":     False,
-                "madeForKids":                made_for_kids,
-            }
+        requested = {
+            "privacyStatus": (privacy, "privacy"),
+            "selfDeclaredMadeForKids": (made_for_kids, "made_for_kids"),
+            "license": (license, "license"),
+            "embeddable": (embeddable, "embeddable"),
+            "publicStatsViewable": (public_stats, "public_stats"),
+            "containsSyntheticMedia": (contains_synthetic_media, "contains_synthetic_media"),
         }
-
-        youtube.videos().update(
-            part="snippet,status",
-            body=body
-        ).execute()
-
+        status_edits = {key: value for key, (value, field) in requested.items()
+                        if value is not None and (changed is None or field in edits)}
+        if status_edits:
+            status = {key: old_status[key] for key in (*requested, "publishAt") if key in old_status}
+            status.update(status_edits)
+            if privacy and privacy != "private" and "privacyStatus" in status_edits:
+                status.pop("publishAt", None)
+            body["status"] = status
+            parts.append("status")
+        if paid_promo is not None and (changed is None or "paid_promotion" in edits):
+            body["paidProductPlacementDetails"] = {"hasPaidProductPlacement": bool(paid_promo)}
+            parts.append("paidProductPlacementDetails")
+        if not parts:
+            return True
+        request = youtube.videos().update(part=",".join(parts), body=body)
+        budget.check()
+        try:
+            request.execute()
+        except Exception as exc:
+            if mutation_may_have_succeeded(exc):
+                raise IndeterminateYouTubeUpdate(
+                    f"YouTube may have received the update for {youtube_id}. Refresh the video before retrying."
+                ) from exc
+            raise
         log(f"  Updated: https://youtu.be/{youtube_id}")
-        log(f"  Title: {title[:60]}")
         return True
-
-    except HttpError as e:
-        log(f"  ERROR pushing metadata for {youtube_id}: {e}")
+    except Exception as exc:
+        log(f"  ERROR pushing metadata for {youtube_id}: {exc}")
+        if raise_errors:
+            raise
         return False

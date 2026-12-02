@@ -56,6 +56,8 @@ class AnalyticsGui(CotBaseWindow):
             subtitle="Pull video performance stats and leaderboard",
             width=720, height=620,
         )
+        self._running = False
+        self._stop_event = threading.Event()
         self._build_options()
         self._build_action_buttons()
 
@@ -84,6 +86,9 @@ class AnalyticsGui(CotBaseWindow):
             command=self._run_leaderboard,
         ).grid(row=0, column=1, padx=6, pady=8, sticky="ew")
 
+        self.stop_btn = ctk.CTkButton(self.buttons_frame, text="Stop Analytics",
+            command=self._stop, state="disabled", fg_color="#565656")
+        self.stop_btn.grid(row=1, column=0, padx=6, pady=4, sticky="ew")
         ctk.CTkButton(
             self.buttons_frame, text="Clear Log",
             fg_color="transparent", border_width=1,
@@ -93,6 +98,11 @@ class AnalyticsGui(CotBaseWindow):
     # ── Pull analytics ───────────────────────────────────────────
 
     def _run_pull(self):
+        if self._running:
+            return
+        self._running = True
+        self._stop_event.clear()
+        self.stop_btn.configure(state="normal", fg_color="#C0392B")
         self.clear_log()
         self.show_progress()
         self.set_status("Pulling analytics...")
@@ -103,24 +113,37 @@ class AnalyticsGui(CotBaseWindow):
         threading.Thread(target=self._pull_thread, daemon=True).start()
 
     def _pull_thread(self):
+        failure = None
         old_stdout = sys.stdout
-        sys.stdout = _GuiWriter(self.log)
+        writer = _GuiWriter(self.log)
+        sys.stdout = writer
         try:
             from cot_core.analytics_core import run_analytics
-            run_analytics(reload_module=True, log_cb=lambda s: self.log(s, "info"))
+            run_analytics(reload_module=True, log_cb=lambda s: self.log(s, "info"),
+                          cancel_event=self._stop_event)
             self.log("-" * 48, "info")
             self.log("Analytics pull complete.", "success")
+        except InterruptedError as e:
+            failure = "Stopped: " + str(e)
+            self.log(failure, "info")
         except Exception as e:
             import traceback
+            failure = str(e)
             self.log(f"Error: {e}", "error")
             self.log(traceback.format_exc(), "error")
         finally:
+            writer.flush()
             sys.stdout = old_stdout
-            self.after(0, self._finish)
+            self.post_ui(self._finish, failure)
 
     # ── Leaderboard ──────────────────────────────────────────────
 
     def _run_leaderboard(self):
+        if self._running:
+            return
+        self._running = True
+        self._stop_event.clear()
+        self.stop_btn.configure(state="disabled", fg_color="#565656")
         self.clear_log()
         self.show_progress()
         self.set_status("Loading leaderboard...")
@@ -128,23 +151,50 @@ class AnalyticsGui(CotBaseWindow):
         threading.Thread(target=self._leaderboard_thread, daemon=True).start()
 
     def _leaderboard_thread(self):
+        failure = None
         old_stdout = sys.stdout
-        sys.stdout = _GuiWriter(self.log)
+        writer = _GuiWriter(self.log)
+        sys.stdout = writer
         try:
             from cot_core.analytics_core import show_leaderboard
             show_leaderboard(reload_module=True, log_cb=lambda s: self.log(s, "info"))
+        except InterruptedError as e:
+            failure = "Stopped: " + str(e)
+            self.log(failure, "info")
         except Exception as e:
             import traceback
+            failure = str(e)
             self.log(f"Error: {e}", "error")
             self.log(traceback.format_exc(), "error")
         finally:
+            writer.flush()
             sys.stdout = old_stdout
-            self.after(0, self._finish)
+            self.post_ui(self._finish, failure)
 
-    def _finish(self):
+    def _stop(self):
+        if self._running:
+            self._stop_event.set()
+            self.stop_btn.configure(state="disabled", fg_color="#565656")
+            self.set_status("Stopping after current YouTube API request…")
+
+    def _can_navigate(self):
+        if self._running:
+            self._stop()
+            self.set_status("Stopping analytics before closing. Any current request may finish.")
+            return False
+        return super()._can_navigate()
+
+    def _finish(self, error=None):
+        self._running = False
         self.hide_progress()
         self.pull_btn.configure(state="normal")
-        self.set_status("Done")
+        self.stop_btn.configure(state="disabled", fg_color="#565656")
+        if error and error.startswith("Stopped:"):
+            self.set_feedback("warning", error)
+        elif error:
+            self.set_feedback("error", "Analytics failed: " + error)
+        else:
+            self.set_feedback("success", "Analytics completed successfully")
 
 
 if __name__ == "__main__":

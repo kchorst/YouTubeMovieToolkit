@@ -5,7 +5,7 @@
 # Purpose:
 #   Shared configuration for the YouTube Video Toolkit pipeline.
 #   All scripts import this module to get their settings.
-#   Settings are stored in cot_config.json (gitignored).
+#   Settings are stored in the per-user application directory (gitignored when local).
 #
 # Features:
 #   - First-run wizard: auto-launches if no config found
@@ -22,7 +22,7 @@
 #   cfg.run_admin()              # launch admin wizard
 #
 # Config file:
-#   cot_config.json — saved in same folder as this script.
+#   cot_config.json — stored in the per-user YouTubeVideoToolkit settings folder.
 #   Add to .gitignore — contains personal paths and credentials.
 # ------------------------------------------------------------
 
@@ -52,7 +52,9 @@ from cot_core.local_llm import (
 
 # ── Location of config file ───────────────────────────────────
 SCRIPTS_DIR  = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH  = os.path.join(SCRIPTS_DIR, "cot_config.json")
+from cot_core.settings_store import bootstrap, settings_file
+bootstrap(SCRIPTS_DIR)
+CONFIG_PATH = settings_file("cot_config.json")
 VERSION      = "1.0.0"
 
 # Force UTF-8 output so box-drawing chars work on Windows cp1252 terminals
@@ -122,7 +124,7 @@ DEFAULTS = {
     "YT_PUBLISH":         "immediate",
     "YT_EMBEDDABLE":      True,
     "YT_PUBLIC_STATS":    True,
-    "YT_PAID_PROMO":      False,
+    "YT_PAID_PROMO":      False,  # default for new uploads; editable per movie
     "YT_LANGUAGE":        "en",
     "YT_AUDIO_LANGUAGE":  "en",
 
@@ -168,11 +170,14 @@ def load(gui_mode=False):
         except Exception as e:
             try:
                 ts = time.strftime("%Y%m%d_%H%M%S")
-                corrupt_path = os.path.join(SCRIPTS_DIR, f"cot_config.corrupt.{ts}.json")
+                # Preserve, never relocate, the user's original settings.
+                # An invalid JSON file can be repaired using this backup;
+                # moving it into the installation breaks upgrades.
+                corrupt_path = CONFIG_PATH + f".corrupt.{ts}.backup"
                 try:
-                    os.replace(CONFIG_PATH, corrupt_path)
+                    import shutil
+                    shutil.copy2(CONFIG_PATH, corrupt_path)
                 except Exception:
-                    # If replace fails (e.g., permission), keep original and fall back.
                     pass
             except Exception:
                 pass
@@ -194,6 +199,7 @@ def load(gui_mode=False):
 def save():
     """Save current config to cot_config.json."""
     try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
         tmp_path = CONFIG_PATH + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(_config, f, indent=2)
@@ -228,7 +234,8 @@ def _derive_paths():
 
     out = (_config.get("OUTPUT_DIR") or "").strip()
     if not out:
-        out = default_output_dir(pics)
+        # Blank output means the source folder, not a separate YouTubeVideos directory.
+        out = pics
         _config["OUTPUT_DIR"] = out
 
     if not (_config.get("AUDIO_DIR") or "").strip():
@@ -288,10 +295,8 @@ def run_wizard():
     val = input(f"  Pictures folder [{cfg['PICTURES_DIR'] or 'e.g. C:\\Users\\You\\Pictures'}]: ").strip()
     if val: cfg["PICTURES_DIR"] = val
 
-    default_output = cfg["OUTPUT_DIR"] or (
-        os.path.join(cfg["PICTURES_DIR"], "YouTubeVideos") if cfg["PICTURES_DIR"] else ""
-    )
-    val = input(f"  Output/movies folder [{default_output}]: ").strip()
+    default_output = cfg["OUTPUT_DIR"] or cfg["PICTURES_DIR"]
+    val = input(f"  Output Folder (Enter = use Source Folder) [{default_output}]: ").strip()
     cfg["OUTPUT_DIR"] = val if val else default_output
 
     val = input(f"  Audio folder [{cfg.get('AUDIO_DIR') or default_audio_dir()}]: ").strip()

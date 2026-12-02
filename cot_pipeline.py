@@ -110,7 +110,7 @@ def has_exclude_images(folder_path):
     exclude_path = os.path.join(folder_path, EXCLUDE_NAME)
     if not os.path.isdir(exclude_path):
         return False
-    image_exts = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".webp"}
+    image_exts = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".webp", ".heif", ".heic"}
     for f in os.listdir(exclude_path):
         if os.path.splitext(f)[1].lower() in image_exts:
             return True
@@ -130,19 +130,25 @@ def get_metadata_state(folder_name, csv_rows):
     return any(r.get("folder_name", "").strip() == folder_name for r in csv_rows)
 
 
-def get_upload_state(folder_name, upload_log):
-    """Check if folder_name has been uploaded to YouTube."""
-    return folder_name in upload_log
+def get_upload_state(folder_name, upload_log, csv_rows=None):
+    """Only report confirmed uploads with matching immutable MP4 identity."""
+    from cot_core.upload_identity import history_status
+    from cot_core.upload_selection import upload_movie
+    for row in csv_rows or []:
+        if row.get("folder_name", "").strip() == folder_name:
+            status, uploaded_id = history_status(row, upload_movie(row), upload_log)
+            if uploaded_id:
+                return True
+    return False
 
 
-def get_yt_privacy(folder_name, upload_log):
-    """Return privacy status for uploaded video, or '' if not uploaded."""
-    entry = upload_log.get(folder_name)
-    if not entry:
-        return ""
-    if isinstance(entry, dict):
-        return entry.get("privacy", "uploaded")
-    return "uploaded"
+def get_yt_privacy(folder_name, upload_log, csv_rows=None):
+    """Return saved local privacy only for an exactly confirmed uploaded MP4."""
+    if get_upload_state(folder_name, upload_log, csv_rows):
+        for row in csv_rows or []:
+            if row.get("folder_name", "").strip() == folder_name:
+                return row.get("privacy", "uploaded")
+    return ""
 
 
 def load_csv_rows():
@@ -151,8 +157,8 @@ def load_csv_rows():
     if not path or not os.path.isfile(path):
         return []
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return list(csv.DictReader(f))
+        from cot_core.upload_identity import ensure_movie_ids
+        return ensure_movie_ids(path)
     except Exception:
         return []
 
@@ -235,8 +241,8 @@ def show_dashboard(root):
         silent, music = get_mp4_state(folder_name)
         excl          = has_exclude_images(folder_path)
         meta          = get_metadata_state(folder_name, csv_rows)
-        uploaded      = get_upload_state(folder_name, upload_log)
-        privacy       = get_yt_privacy(folder_name, upload_log)
+        uploaded      = get_upload_state(folder_name, upload_log, csv_rows)
+        privacy       = get_yt_privacy(folder_name, upload_log, csv_rows)
 
         video_sym = "done" if silent and not excl else ("REDO" if excl else "----")
         music_sym = "done" if music  else "----"
@@ -261,7 +267,7 @@ def show_dashboard(root):
     music_done = sum(1 for n, p in folders if get_mp4_state(n)[1])
     needs_redo = sum(1 for n, p in folders if has_exclude_images(p))
     meta_done  = sum(1 for n, p in folders if get_metadata_state(n, csv_rows))
-    yt_done    = sum(1 for n, p in folders if get_upload_state(n, upload_log))
+    yt_done    = sum(1 for n, p in folders if get_upload_state(n, upload_log, csv_rows))
 
     print(f"\n  Total folders : {total}")
     print(f"  Video done    : {video_done}  |  Needs re-render : {needs_redo}")

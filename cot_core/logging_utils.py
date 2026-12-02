@@ -1,7 +1,17 @@
 import os
 import time
 import traceback
+from pathlib import Path
 from typing import Optional, Callable
+
+
+def app_state_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        state = Path(base) if base else Path.home() / "AppData" / "Local"
+    else:
+        state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return state / "YouTubeVideoToolkit"
 
 
 def append_line(path: str, line: str) -> None:

@@ -13,7 +13,6 @@ import json
 import subprocess
 import threading
 import io
-import subprocess
 import time
 
 SCRIPTS_DIR = os.environ.get(
@@ -22,9 +21,11 @@ SCRIPTS_DIR = os.environ.get(
 )
 sys.path.insert(0, SCRIPTS_DIR)
 
+from cot_core.process_utils import ProcessStopped
+
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
-from cot_gui.cot_base_gui import CotBaseWindow, SCRIPTS_DIR
+from cot_gui.cot_base_gui import CotBaseWindow, SCRIPTS_DIR, handoff_to_next
 from cot_core.launch_utils import launch_interactive_windows
 from cot_core.logging_utils import log_exception
 from cot_core.crash_utils import install_global_crash_handler
@@ -45,11 +46,18 @@ CREATE_NO_WINDOW   = 0x08000000
 class MakeShowGui(CotBaseWindow):
     def __init__(self):
         super().__init__(
-            title="Video Creator",
-            subtitle="Create videos from media folders or add sound workflows",
-            width=700, height=640,
+            title="Create Movie",
+            subtitle="One source folder or a backlog of subfolders → finished MP4s",
+            width=760, height=680, scroll_options=True,
         )
         self._launch_guard = False
+        self._running = False
+        self._rendered_movie = None
+        self._batch_outcome = None
+        self._batch_skipped_files = 0
+        self._batch_registry = None
+        self._last_movie_mode = "E"
+        self._active_project = None  # Source folder actually used for the rendered MP4.
         self._pause_event = threading.Event()
         self._stop_event = threading.Event()
         self._build_options()
@@ -84,12 +92,12 @@ class MakeShowGui(CotBaseWindow):
         if not p or not os.path.isdir(p):
             return
         p = os.path.normpath(p)
-        root = os.path.dirname(p)
-        if root and os.path.isdir(root):
-            try:
-                self._root_var.set(root)
-            except Exception:
-                pass
+        # One chosen source folder is handed across screens unchanged. Do not
+        # substitute its parent (the backlog holding folder) as the source.
+        try:
+            self._root_var.set(p)
+        except Exception:
+            pass
         try:
             if not requested_mode:
                 self._mode_var.set("E — Create movie from media folder")
@@ -97,7 +105,8 @@ class MakeShowGui(CotBaseWindow):
         except Exception:
             pass
         try:
-            self._project_var.set(p)
+            self._project_var.set("")  # source root itself, not a nested project
+            self._refresh_projects()
         except Exception:
             pass
 
@@ -174,9 +183,12 @@ class MakeShowGui(CotBaseWindow):
         ).grid(row=2, column=1, sticky="w", padx=8, pady=6)
 
         # Pictures folder
-        self._root_label = ctk.CTkLabel(self.options_frame, text="Pictures folder:", anchor="w")
+        self._root_label = ctk.CTkLabel(self.options_frame, text="Source Folder:", anchor="w")
         self._root_label.grid(row=3, column=0, sticky="w", padx=12, pady=6)
-        default_root = cfg.get("PICTURES_DIR", "") if HAS_CONFIG else ""
+        # In single-folder mode prefer the last exact trip, not its parent library.
+        default_root = (cfg.get("LAST_PROJECT_FOLDER", "") or cfg.get("PICTURES_DIR", "")) if HAS_CONFIG else ""
+        if default_root and not os.path.isdir(default_root):
+            default_root = cfg.get("PICTURES_DIR", "") if HAS_CONFIG else ""
         self._root_var = ctk.StringVar(value=default_root)
         ctk.CTkEntry(self.options_frame, textvariable=self._root_var, width=280
                      ).grid(row=3, column=1, columnspan=2, sticky="w", padx=8, pady=6)
@@ -184,7 +196,7 @@ class MakeShowGui(CotBaseWindow):
                       command=self._browse_root
                       ).grid(row=3, column=3, padx=4, pady=6)
 
-        self._project_label = ctk.CTkLabel(self.options_frame, text="Project:", anchor="w")
+        self._project_label = ctk.CTkLabel(self.options_frame, text="Optional subfolder:", anchor="w")
         self._project_label.grid(row=4, column=0, sticky="w", padx=12, pady=6)
         self._project_var = ctk.StringVar(value="")
         self._project_menu = ctk.CTkOptionMenu(
@@ -235,7 +247,7 @@ class MakeShowGui(CotBaseWindow):
         )
         self._mode_hint.grid(row=6, column=0, columnspan=4, sticky="w", padx=12, pady=(0, 10))
 
-        self._e_include_flipbooks_var = ctk.BooleanVar(value=True)
+        self._e_include_flipbooks_var = ctk.BooleanVar(value=False)
         self._e_include_flipbooks_cb = ctk.CTkCheckBox(
             self.options_frame,
             text="Include flipbooks (optional)",
@@ -243,7 +255,7 @@ class MakeShowGui(CotBaseWindow):
         )
         self._e_include_flipbooks_cb.grid(row=7, column=0, columnspan=4, sticky="w", padx=12, pady=(0, 6))
 
-        self._e_use_music_var = ctk.BooleanVar(value=True)
+        self._e_use_music_var = ctk.BooleanVar(value=False)
         self._e_use_music_cb = ctk.CTkCheckBox(
             self.options_frame,
             text="Add music (optional)",
@@ -282,6 +294,19 @@ class MakeShowGui(CotBaseWindow):
         )
         self._e_duck_menu.grid(row=10, column=1, sticky="w", padx=8, pady=(0, 6))
 
+        ctk.CTkLabel(self.options_frame, text="Output Folder (optional):", anchor="w").grid(
+            row=11, column=0, padx=12, pady=6, sticky="w")
+        # Respect a deliberately configured output directory; empty means use source.
+        configured_output = (cfg.get("OUTPUT_DIR", "") if HAS_CONFIG else "") or ""
+        source_default = (cfg.get("PICTURES_DIR", "") if HAS_CONFIG else "") or ""
+        self._output_var = ctk.StringVar(value="" if os.path.normcase(os.path.abspath(configured_output or '.')) == os.path.normcase(os.path.abspath(source_default or '.')) else configured_output)
+        ctk.CTkEntry(self.options_frame, textvariable=self._output_var, width=280,
+                     placeholder_text="Blank = save MP4 beside source media").grid(
+            row=11, column=1, columnspan=2, padx=8, pady=6, sticky="w")
+        ctk.CTkButton(self.options_frame, text="Browse", width=80,
+                      command=self._browse_output).grid(row=11, column=3, padx=4, pady=6)
+
+
         self._project_label.grid_remove()
         self._project_menu.grid_remove()
         self._project_refresh_btn.grid_remove()
@@ -303,15 +328,17 @@ class MakeShowGui(CotBaseWindow):
     def _on_mode_select(self, value):
         mode_letter = (value or "").strip()[:1].upper()
         if mode_letter == "E":
-            self._root_label.configure(text="Pictures folder:")
+            self._root_label.configure(text="Source Folder:")
             self._mode_hint.configure(
-                text="Create ONE MP4 from the selected media folder. Audio can be auto-detected from the folder or selected manually."
+                text="Selected source folder → one MP4. Flipbooks and music optional. Blank output = source."
             )
-            self._project_label.grid()
-            self._project_menu.grid()
-            self._project_refresh_btn.grid()
-            self._project_browse_btn.grid()
-            self._refresh_projects()
+            # A single source folder must never be redirected to a remembered
+            # or stale subfolder. Backlogs have their own mode (F).
+            self._project_var.set("")
+            self._project_label.grid_remove()
+            self._project_menu.grid_remove()
+            self._project_refresh_btn.grid_remove()
+            self._project_browse_btn.grid_remove()
             self._e_include_flipbooks_cb.grid()
             self._e_use_music_cb.grid()
             self._e_auto_music_cb.grid()
@@ -321,9 +348,9 @@ class MakeShowGui(CotBaseWindow):
             self._e_duck_menu.grid()
             self._on_e_use_music_toggle()
         elif mode_letter == "F":
-            self._root_label.configure(text="Projects root folder:")
+            self._root_label.configure(text="Source Folder (containing trip subfolders):")
             self._mode_hint.configure(
-                text="Create one MP4 for EACH immediate subfolder. Each folder can use its own detected audio, or one selected audio file for all."
+                text="Backlog: each immediate source subfolder → its own MP4. Blank output = each subfolder."
             )
             self._project_label.grid_remove()
             self._project_menu.grid_remove()
@@ -338,7 +365,7 @@ class MakeShowGui(CotBaseWindow):
             self._e_duck_menu.grid()
             self._on_e_use_music_toggle()
         else:
-            self._root_label.configure(text="Pictures folder:")
+            self._root_label.configure(text="Source Folder:")
             self._mode_hint.configure(text="Advanced/legacy modes may open a terminal window for input.")
             self._project_label.grid_remove()
             self._project_menu.grid_remove()
@@ -379,6 +406,7 @@ class MakeShowGui(CotBaseWindow):
         folder = filedialog.askdirectory(title="Select pictures root folder")
         if folder:
             self._root_var.set(folder)
+            self._project_var.set("")  # A previous optional child must not override new source.
             self._persist_config(PICTURES_DIR=folder, LAST_PROJECT_ROOT=folder)
             mode_letter = (self._mode_var.get() or "").strip()[:1].upper()
             if mode_letter == "E":
@@ -427,7 +455,7 @@ class MakeShowGui(CotBaseWindow):
             pass
 
         if self._project_var.get() not in values:
-            self._project_var.set(values[0])
+            self._project_var.set("")
 
     def _resolve_project_path(self):
         root = self._root_var.get().strip()
@@ -441,6 +469,9 @@ class MakeShowGui(CotBaseWindow):
             if os.path.isdir(p):
                 return p
 
+        # Single Folder mode: the source itself is a valid media folder.
+        if root and os.path.isdir(root):
+            return root
         return None
 
     def _auto_select_audio_for_current_project(self):
@@ -457,6 +488,21 @@ class MakeShowGui(CotBaseWindow):
                 pass
         return audio
 
+    def _browse_output(self):
+        folder = filedialog.askdirectory(title="Optional folder for finished MP4 files")
+        if folder:
+            self._output_var.set(folder)
+
+    def _output_destination(self, source):
+        path = self._output_var.get().strip()
+        if not path:
+            return None
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"Cannot create output folder: {path}\n{exc}") from exc
+        return os.path.abspath(path)
+
     def _browse_audio(self):
         path = filedialog.askopenfilename(
             title="Select music file",
@@ -466,33 +512,105 @@ class MakeShowGui(CotBaseWindow):
             self._e_audio_var.set(path)
             self._persist_config(AUDIO_DIR=os.path.dirname(path))
 
+    def _open_next_step(self):
+        if self._last_movie_mode in ("F", "B"):
+            if self._batch_registry is None or not self._batch_registry.completed:
+                self.set_feedback("warning", "No completed batch movies to review; inspect the batch results first.")
+                return
+            try:
+                from cot_gui.batch_review import open_completed_batch_review
+                open_completed_batch_review(self, self._batch_registry)
+            except Exception as exc:
+                self.set_feedback("error", f"Cannot open batch review: {exc}")
+            return
+        if not self._rendered_movie or not os.path.isfile(self._rendered_movie):
+            messagebox.showwarning("No movie yet", "Create a movie successfully before preparing metadata.")
+            return
+        try:
+            source = self._active_project or self._root_var.get().strip()
+            output_folder = os.path.dirname(self._rendered_movie)
+            handoff_to_next(self, "metadata_gui.py", project_path=source,
+                           movie_path=self._rendered_movie, output_dir=output_folder)
+        except Exception as exc:
+            messagebox.showerror("Next Step unavailable", str(exc))
+
+    def _play_finished_movie(self):
+        """Play the MP4 produced by this window, never a stale saved path."""
+        movie = self._rendered_movie
+        if not movie or not os.path.isfile(movie):
+            messagebox.showwarning(
+                "No finished movie",
+                "Create Movie must finish successfully before playback is available."
+            )
+            self.play_btn.configure(state="disabled")
+            return
+        try:
+            from cot_gui.draft_review import _play_movie
+            _play_movie(movie)
+        except Exception as exc:
+            messagebox.showerror("Cannot play movie", str(exc))
+
+    def _review_draft(self):
+        if self._last_movie_mode in ("F", "B"):
+            self._open_next_step()
+            return
+        from cot_gui.draft_review import open_draft_review
+        movie = self._rendered_movie if self._rendered_movie and os.path.isfile(self._rendered_movie) else None
+        # A selected trip subfolder must not silently become its holding folder.
+        source = (self._active_project if movie else None) or (
+            self._resolve_project_path() if self._mode_var.get().startswith("E")
+            else self._root_var.get().strip()
+        )
+        open_draft_review(self, movie=movie, source=source)
+
     def _build_action_buttons(self):
+        """A first-time movie workflow in the actual order of operation.
+
+        Review is optional; creation is the primary action, followed by local
+        preview/metadata. Stop and Pause are disabled outside a running render.
+        """
+        self.review_media_btn = ctk.CTkButton(
+            self.buttons_frame, text="Review / Exclude Photos and Videos",
+            command=self._review_media,
+        )
+        self.review_media_btn.grid(row=0, column=0, columnspan=3, padx=6, pady=(6, 1), sticky="ew")
+        ctk.CTkLabel(
+            self.buttons_frame,
+            text="1 (optional). Review source images and clips before creation; never move rejects into .cot.",
+            text_color="gray", anchor="w",
+        ).grid(row=1, column=0, columnspan=3, sticky="ew", padx=8, pady=(0, 3))
+
         self.run_btn = ctk.CTkButton(
-            self.buttons_frame, text="Create / Process Video",
+            self.buttons_frame, text="Create Movie",
             command=self._run,
             font=ctk.CTkFont(size=13, weight="bold"), height=38,
         )
-        self.run_btn.grid(row=0, column=0, padx=(0, 6), pady=8, sticky="ew")
-
+        self.run_btn.grid(row=2, column=0, padx=(0, 6), pady=5, sticky="ew")
         self.pause_btn = ctk.CTkButton(
-            self.buttons_frame,
-            text="Pause",
-            command=self._toggle_pause,
-            state="disabled",
+            self.buttons_frame, text="Pause", command=self._toggle_pause, state="disabled",
         )
-        self.pause_btn.grid(row=0, column=1, padx=6, pady=8, sticky="ew")
-
+        self.pause_btn.grid(row=2, column=1, padx=6, pady=5, sticky="ew")
         self.stop_btn = ctk.CTkButton(
-            self.buttons_frame,
-            text="Stop",
-            command=self._stop_run,
-            fg_color="#F44336",
-            hover_color="#D32F2F",
-            text_color="black",
-            text_color_disabled="black",
-            state="disabled",
+            self.buttons_frame, text="Stop (when running)", command=self._stop_run,
+            fg_color=("#B0B0B0", "#555555"), hover_color="#D32F2F",
+            text_color="black", text_color_disabled="black", state="disabled",
         )
-        self.stop_btn.grid(row=0, column=2, padx=(6, 0), pady=8, sticky="ew")
+        self.stop_btn.grid(row=2, column=2, padx=(6, 0), pady=5, sticky="ew")
+
+        self.play_btn = ctk.CTkButton(
+            self.buttons_frame, text="Play Finished Movie",
+            command=self._play_finished_movie, state="disabled",
+        )
+        self.play_btn.grid(row=3, column=0, padx=6, pady=4, sticky="ew")
+        self.next_btn = ctk.CTkButton(
+            self.buttons_frame, text="Next: Local Metadata",
+            command=self._open_next_step, state="disabled",
+        )
+        self.next_btn.grid(row=3, column=1, columnspan=2, padx=6, pady=4, sticky="ew")
+        ctk.CTkButton(
+            self.buttons_frame, text="Create / Edit Local Metadata",
+            command=self._review_draft,
+        ).grid(row=4, column=0, columnspan=3, padx=6, pady=(3, 6), sticky="ew")
 
     def _toggle_pause(self):
         if self._pause_event.is_set():
@@ -510,6 +628,25 @@ class MakeShowGui(CotBaseWindow):
         self._stop_event.set()
         self.set_status("Stopping...")
         self.log("Stop requested...", "info")
+
+    def _review_media(self):
+        """Offer the non-destructive picker before, never during, rendering."""
+        if self._running:
+            messagebox.showwarning("Movie creation running",
+                "Finish the render or stop it before changing source exclusions.", parent=self)
+            return
+        from cot_gui.media_picker import open_media_picker, open_batch_media_picker
+        mode = self._mode_var.get()
+        try:
+            source = self._resolve_project_path()
+            callback = lambda total, skipped: self.log(
+                f"Selections saved: {total - skipped} included, {skipped} excluded; originals untouched.", "success")
+            if mode.startswith("F"):
+                open_batch_media_picker(self, source, on_saved=callback)
+            else:
+                open_media_picker(self, source, on_saved=callback)
+        except Exception as exc:
+            messagebox.showerror("Review / Exclude Media", str(exc), parent=self)
 
     def _get_bpm(self):
         val = self._bpm_var.get()
@@ -529,35 +666,71 @@ class MakeShowGui(CotBaseWindow):
         out_w, out_h = self._get_output_dims()
 
         mode_letter = self._mode_var.get()[0]
+        self._last_movie_mode = mode_letter
+        self._batch_outcome = None
+        self._batch_skipped_files = 0
+        self._batch_registry = None
+        self._rendered_movie = None
+        self.next_btn.configure(state="disabled", text=("Next: Review Batch Movies" if mode_letter in ("F", "B")
+                                                        else "Next: Local Metadata"))
         root = self._root_var.get().strip()
         self._persist_config(PICTURES_DIR=root, LAST_PROJECT_ROOT=root, WORKFLOW_MODE={"A":"single_folder","B":"batch_folders","C":"batch_folders","D":"single_or_batch","E":"single_folder","F":"batch_folders"}.get(mode_letter, "single_or_batch"))
 
         if mode_letter not in ("D", "E") and (not root or not os.path.isdir(root)):
-            messagebox.showerror("No Folder", "Please select a valid pictures folder.")
+            messagebox.showerror("No Folder", "Please select an existing Source Folder.")
             return
 
         # Mode E — project mixed show (one folder)
         if mode_letter == "E":
+            # Honor the selected trip/subfolder. The previous implementation
+            # always passed the holding (root) folder to the renderer, even
+            # when a specific trip was selected in the Project dropdown.
             project_root = self._resolve_project_path()
+            project_root = os.path.abspath(project_root) if project_root else None
             if not project_root:
-                messagebox.showerror("No Project", "Please select a valid project folder.")
+                messagebox.showerror("No Project", "Please select an existing Source Folder.")
                 return
 
-            try:
-                if root and os.path.isdir(root):
-                    if os.path.abspath(project_root).lower() == os.path.abspath(root).lower():
-                        proceed = messagebox.askokcancel(
-                            "Large Folder Warning",
-                            "Mode E is set to render your entire Pictures folder:\n\n"
-                            f"{project_root}\n\n"
-                            "This may process thousands of images. Continue?",
-                        )
-                        if not proceed:
-                            return
-            except Exception:
-                pass
-
             include_flipbooks = bool(self._e_include_flipbooks_var.get())
+            from cot_core.image_support import IMAGE_EXTENSIONS
+            from cot_core.media_selections import media_files, normalize_exclusion, read_exclusions
+            from cot_core.special_media import reserved_role
+
+            try:
+                excluded = read_exclusions(project_root)
+                selected = [name for name in media_files(project_root)
+                            if normalize_exclusion(name) not in excluded]
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Media selection unavailable", str(exc), parent=self)
+                return
+            source_images = [name for name in selected
+                             if os.path.splitext(name)[1].casefold() in IMAGE_EXTENSIONS
+                             and reserved_role(name) != "thumbnail"]
+            source_videos = [name for name in selected
+                             if os.path.splitext(name)[1].casefold() not in IMAGE_EXTENSIONS]
+            if not source_images and not source_videos:
+                messagebox.showerror("No selected media",
+                    "Choose a trip with at least one included still photo or video.", parent=self)
+                return
+            if not source_images:
+                proceed = messagebox.askyesno(
+                    "No still images selected",
+                    f"Source: {project_root}\n\nNo included still image was detected. "
+                    f"Found {len(source_videos)} source video(s).\n\n"
+                    "Continuing will make a movie from the included clips. "
+                    "If you expected photos, choose No and correct the Source Folder.\n\nContinue without photos?",
+                )
+                if not proceed:
+                    return
+            else:
+                self.log(f"Preflight: {len(source_images)} still photos and {len(source_videos)} source videos in {project_root}", "info")
+            try:
+                output_dir = self._output_destination(project_root)
+            except ValueError as exc:
+                messagebox.showerror("Output folder", str(exc))
+                return
+            self.log(f"Source: {project_root}", "info")
+            self.log(f"Finished MP4 folder: {output_dir or project_root}", "info")
 
             audio_path = None
             if bool(self._e_use_music_var.get()):
@@ -579,31 +752,44 @@ class MakeShowGui(CotBaseWindow):
 
             duck_db = self._get_duck_db()
 
+            self._rendered_movie = None
+            self.next_btn.configure(state="disabled")
+            self.play_btn.configure(state="disabled")
             self.clear_log()
             self.show_progress()
             self.set_status("Running mixed show...")
+            self._running = True
             self.run_btn.configure(state="disabled")
             self.pause_btn.configure(state="normal", text="Pause")
-            self.stop_btn.configure(state="normal")
+            self.stop_btn.configure(state="normal", fg_color="#B91C1C")
             self._stop_event.clear()
             self._pause_event.clear()
+            self._active_project = project_root
             self._persist_config(LAST_PROJECT_FOLDER=project_root, LAST_PROJECT_ROOT=os.path.dirname(project_root))
-            self.log("Create movie from media folder", "info")
-            self.log(f"BPM: {bpm}  |  Project: {project_root}", "info")
+            self.log("Create Movie — Single Folder", "info")
+            self.log(f"BPM: {bpm}  |  Source: {project_root}", "info")
+            self.log("Creating an MP4 now; Media Prep only prepares source media.", "info")
             self.log(f"Output: {out_w}x{out_h}", "info")
             self.log("-" * 48, "info")
             threading.Thread(
                 target=self._run_project_mixed,
-                args=(bpm, project_root, include_flipbooks, audio_path, duck_db, out_w, out_h),
+                args=(bpm, project_root, include_flipbooks, audio_path, duck_db, out_w, out_h, output_dir),
                 daemon=True,
             ).start()
             return
 
         if mode_letter == "F":
             include_flipbooks = bool(self._e_include_flipbooks_var.get())
+            try:
+                output_dir = self._output_destination(root)
+            except ValueError as exc:
+                messagebox.showerror("Output folder", str(exc))
+                return
+            self.log(f"Batch source: {root}", "info")
+            self.log(f"Finished MP4s: {output_dir or 'each source subfolder'}", "info")
 
             audio_path = None
-            auto_audio = bool(self._e_auto_music_var.get())
+            auto_audio = bool(self._e_use_music_var.get()) and bool(self._e_auto_music_var.get())
             if bool(self._e_use_music_var.get()):
                 ap = (self._e_audio_var.get() or "").strip()
                 if not auto_audio and ap and os.path.isfile(ap):
@@ -615,11 +801,13 @@ class MakeShowGui(CotBaseWindow):
 
             duck_db = self._get_duck_db()
 
+            from cot_core.media_selections import media_files
             try:
                 subs = [
-                    e
-                    for e in os.scandir(root)
-                    if e.is_dir() and (not e.name.startswith("."))
+                    e for e in os.scandir(root)
+                    if e.is_dir() and not e.name.startswith(".")
+                    and e.name.casefold() not in {"exclude", "output", "outputs", "temp", "youtubevideos", "__pycache__"}
+                    and media_files(e.path)
                 ]
             except Exception:
                 subs = []
@@ -633,7 +821,7 @@ class MakeShowGui(CotBaseWindow):
                 "Mode F will render each immediate subfolder under:\n\n"
                 f"{root}\n\n"
                 f"Found {len(subs)} subfolder(s).\n\n"
-                "Folders with an existing *_mixed.mp4 output will be skipped.\n\n"
+                "Existing MP4s are preserved; new runs get a numbered filename.\n\n"
                 "Continue?",
             )
             if not proceed:
@@ -642,18 +830,19 @@ class MakeShowGui(CotBaseWindow):
             self.clear_log()
             self.show_progress()
             self.set_status("Running mixed batch...")
+            self._running = True
             self.run_btn.configure(state="disabled")
             self.pause_btn.configure(state="normal", text="Pause")
-            self.stop_btn.configure(state="normal")
+            self.stop_btn.configure(state="normal", fg_color="#B91C1C")
             self._stop_event.clear()
             self._pause_event.clear()
-            self.log("Batch create movies from folders", "info")
+            self.log("Create Movies — Batch Folders", "info")
             self.log(f"BPM: {bpm}  |  Root: {root}", "info")
             self.log(f"Output: {out_w}x{out_h}", "info")
             self.log("-" * 48, "info")
             threading.Thread(
                 target=self._run_mixed_batch,
-                args=(bpm, root, include_flipbooks, audio_path, duck_db, out_w, out_h, auto_audio),
+                args=(bpm, root, include_flipbooks, audio_path, duck_db, out_w, out_h, auto_audio, output_dir),
                 daemon=True,
             ).start()
             return
@@ -667,9 +856,10 @@ class MakeShowGui(CotBaseWindow):
         self.clear_log()
         self.show_progress()
         self.set_status("Running batch silent render...")
+        self._running = True
         self.run_btn.configure(state="disabled")
         self.pause_btn.configure(state="normal", text="Pause")
-        self.stop_btn.configure(state="normal")
+        self.stop_btn.configure(state="normal", fg_color="#B91C1C")
         self._stop_event.clear()
         self._pause_event.clear()
         self.log(f"Mode B — Batch Silent", "info")
@@ -680,7 +870,7 @@ class MakeShowGui(CotBaseWindow):
                          args=(bpm, root, out_w, out_h), daemon=True).start()
 
 
-    def _run_project_mixed(self, bpm, project_root, include_flipbooks, audio_path, duck_db, out_w, out_h):
+    def _run_project_mixed(self, bpm, project_root, include_flipbooks, audio_path, duck_db, out_w, out_h, output_dir=None):
         old_stdout = sys.stdout
 
         import io
@@ -707,12 +897,20 @@ class MakeShowGui(CotBaseWindow):
         try:
             import make_show
             import make_show_mixed
+            import cot_flipbook_clips
 
             try:
                 make_show.WIDTH = int(out_w)
                 make_show.HEIGHT = int(out_h)
             except Exception:
                 pass
+
+            if include_flipbooks:
+                cot_flipbook_clips.process_project(
+                    project_root, width=int(out_w), height=int(out_h),
+                    overwrite=False, dry_run=False, stop_event=self._stop_event,
+                    pause_event=self._pause_event,
+                )
 
             fps = int(getattr(make_show, "FPS", 30))
             frames_per_image = round((60.0 / float(bpm)) * fps)
@@ -722,7 +920,7 @@ class MakeShowGui(CotBaseWindow):
             final_hold_frames = round(2.0 * fps)
             final_fade_frames = round(2.0 * fps)
 
-            make_show_mixed.run_show(
+            produced = make_show_mixed.run_show(
                 project_root=str(project_root),
                 bpm=int(bpm),
                 frames_per_image=int(frames_per_image),
@@ -731,32 +929,37 @@ class MakeShowGui(CotBaseWindow):
                 audio_fade_sec=float(audio_fade_sec),
                 flipbook_window_min=10,
                 prefer_window_min=2,
-                flipbook_sec=6.0,
+                flipbook_sec=cot_flipbook_clips.DEFAULT_FLIPBOOK_SECONDS,
                 output_fps=int(fps),
                 duck_db=float(duck_db),
                 audio_path=str(audio_path) if audio_path else None,
                 dry_run=False,
                 include_flipbooks=bool(include_flipbooks),
+                output_dir=output_dir,
                 stop_event=self._stop_event,
                 pause_event=self._pause_event,
             )
 
-            if self._stop_event.is_set():
-                self.log("Mixed project render stopped.", "info")
+            if produced and os.path.isfile(produced) and os.path.getsize(produced) > 0:
+                self._rendered_movie = produced
+                self.log(f"Movie created: {produced}", "success")
+                self.post_ui(lambda: self.next_btn.configure(state="normal"))
+                self.post_ui(lambda: self.set_status(f"Movie saved: {produced}"))
             else:
-                self.log("Mixed project render complete.", "success")
-        except make_show_mixed.StopRequested:
+                raise RuntimeError("Rendering returned without confirming a valid output MP4.")
+        except ProcessStopped:
             self.log("Mixed project render stopped.", "info")
         except Exception as e:
             import traceback
 
             self.log(f"Error: {e}", "error")
             self.log(traceback.format_exc(), "error")
+            self.post_ui(lambda: self.set_status("Movie creation failed — see error log"))
         finally:
             sys.stdout = old_stdout
-            self.after(0, self._finish)
+            self.post_ui(self._finish)
 
-    def _run_mixed_batch(self, bpm, root, include_flipbooks, audio_path, duck_db, out_w, out_h, auto_audio=False):
+    def _run_mixed_batch(self, bpm, root, include_flipbooks, audio_path, duck_db, out_w, out_h, auto_audio=False, output_dir=None):
         old_stdout = sys.stdout
 
         import io
@@ -782,38 +985,20 @@ class MakeShowGui(CotBaseWindow):
         sys.stdout = Writer(self.log)
 
         def _has_media(project_root: str) -> bool:
-            try:
-                cot_dir = os.path.join(project_root, ".cot")
-                if os.path.isdir(cot_dir):
-                    fb = os.path.join(cot_dir, "flipbook")
-                    if os.path.isdir(fb):
-                        for _cur, _dirnames, filenames in os.walk(fb):
-                            for fn in filenames:
-                                if fn.lower().endswith(".mp4"):
-                                    return True
-                if os.path.isfile(os.path.join(cot_dir, "flipbook.json")):
-                    return True
-            except Exception:
-                pass
-
-            exts = {".jpg", ".jpeg"}
-            try:
-                for cur, dirnames, filenames in os.walk(project_root):
-                    dirnames[:] = [
-                        d
-                        for d in dirnames
-                        if (not d.startswith(".")) and d.lower() not in ("exclude", ".cot")
-                    ]
-                    for fn in filenames:
-                        if os.path.splitext(fn)[1].lower() in exts:
-                            return True
-            except Exception:
-                return False
-            return False
+            """Check actual included source media, not earlier generated MP4s."""
+            from cot_core.media_selections import media_files, read_exclusions
+            excluded = read_exclusions(project_root)
+            return any(name.replace("\\", "/").casefold() not in excluded
+                       for name in media_files(project_root))
 
         try:
+            from cot_core.batch_review import BatchMovieRegistry
+            import cot_flipbook_clips
             import make_show
             import make_show_mixed
+
+            registry = BatchMovieRegistry(root)
+            self._batch_registry = registry
 
             try:
                 make_show.WIDTH = int(out_w)
@@ -830,15 +1015,17 @@ class MakeShowGui(CotBaseWindow):
             final_fade_frames = round(2.0 * fps)
 
             try:
-                out_dir = str(getattr(make_show, "OUTPUT_DIR", "") or "")
+                out_dir = str(output_dir or "")
             except Exception:
                 out_dir = ""
 
+            from cot_core.media_selections import media_files
             try:
                 entries = [
-                    e.path
-                    for e in os.scandir(root)
-                    if e.is_dir() and (not e.name.startswith("."))
+                    e.path for e in os.scandir(root)
+                    if e.is_dir() and not e.name.startswith(".")
+                    and e.name.casefold() not in {"exclude", "output", "outputs", "temp", "youtubevideos", "__pycache__"}
+                    and media_files(e.path)
                 ]
             except Exception as e:
                 self.log(f"Error scanning root: {e}", "error")
@@ -878,27 +1065,23 @@ class MakeShowGui(CotBaseWindow):
                 folder_name = os.path.basename(os.path.normpath(project_root))
                 self.set_status(f"Mixed batch: {i}/{total}  {folder_name}")
 
-                expected_out = ""
-                try:
-                    expected_out = os.path.join(out_dir, folder_name + "_mixed.mp4") if out_dir else ""
-                except Exception:
-                    expected_out = ""
-
-                if expected_out and os.path.isfile(expected_out):
-                    self.log(f"Skipping [DONE]: {folder_name}", "info")
-                    skipped_done += 1
-                    continue
-
-                if not _has_media(project_root):
-                    self.log(f"Skipping (no images/flipbooks): {folder_name}", "info")
-                    skipped_empty += 1
-                    continue
-
                 self.log(" ", "info")
                 self.log(f"--- {i}/{total}: {folder_name} ---", "header")
 
+                skipped_media = {}
                 try:
-                    make_show_mixed.run_show(
+                    if not _has_media(project_root):
+                        self.log(f"Skipping (no selected source media): {folder_name}", "info")
+                        skipped_empty += 1
+                        continue
+                    if include_flipbooks:
+                        cot_flipbook_clips.process_project(project_root, width=int(out_w), height=int(out_h),
+                                                           overwrite=False, dry_run=False,
+                                                           stop_event=self._stop_event,
+                                                           pause_event=self._pause_event,
+                                                           skipped_media=skipped_media)
+                    trip_audio = audio_path or (detect_audio_for_folder(project_root) if auto_audio else None)
+                    result = make_show_mixed.run_show(
                         project_root=str(project_root),
                         bpm=int(bpm),
                         frames_per_image=int(frames_per_image),
@@ -907,17 +1090,27 @@ class MakeShowGui(CotBaseWindow):
                         audio_fade_sec=float(audio_fade_sec),
                         flipbook_window_min=10,
                         prefer_window_min=2,
-                        flipbook_sec=6.0,
+                        flipbook_sec=cot_flipbook_clips.DEFAULT_FLIPBOOK_SECONDS,
                         output_fps=int(fps),
                         duck_db=float(duck_db),
-                        audio_path=str(detect_audio_for_folder(project_root) if (auto_audio and not audio_path) else audio_path) if (audio_path or auto_audio) else None,
+                        audio_path=trip_audio,
                         dry_run=False,
                         include_flipbooks=bool(include_flipbooks),
+                        output_dir=output_dir,
                         stop_event=self._stop_event,
                         pause_event=self._pause_event,
+                        skipped_media=skipped_media,
                     )
+                    if not result or not os.path.isfile(result) or os.path.getsize(result) <= 0:
+                        raise RuntimeError("Movie renderer returned without a completed MP4")
+                    registry.add_completed(project_root, result, skipped_files=skipped_media)
+                    self._rendered_movie = result
+                    if skipped_media:
+                        self.log(f"Movie created with {len(skipped_media)} media file(s) skipped: {result}", "warning")
+                    else:
+                        self.log(f"Movie created: {result}", "success")
                     done += 1
-                except make_show_mixed.StopRequested:
+                except ProcessStopped:
                     self.log("Mixed batch stopped.", "info")
                     break
                 except Exception as e:
@@ -927,7 +1120,13 @@ class MakeShowGui(CotBaseWindow):
                     self.log(f"Error in {folder_name}: {e}", "error")
                     self.log(traceback.format_exc(), "error")
                     continue
+                finally:
+                    self._batch_skipped_files += len(skipped_media)
 
+            self._batch_outcome = (done, skipped_done + skipped_empty, failed,
+                                   self._stop_event.is_set())
+            if done > 0 and not self._stop_event.is_set():
+                self.post_ui(lambda: self.next_btn.configure(state="normal", text="Next: Review Batch Movies"))
             if self._stop_event.is_set():
                 self.log(
                     f"Mixed batch stopped. Done={done}  SkippedDone={skipped_done}  SkippedEmpty={skipped_empty}  Failed={failed}",
@@ -945,7 +1144,7 @@ class MakeShowGui(CotBaseWindow):
             self.log(traceback.format_exc(), "error")
         finally:
             sys.stdout = old_stdout
-            self.after(0, self._finish)
+            self.post_ui(self._finish)
 
     def _launch_interactive(self, bpm, mode_letter, root, out_w, out_h):
         """Launch interactive modes (A/C/D) in a real terminal window."""
@@ -1011,7 +1210,7 @@ class MakeShowGui(CotBaseWindow):
         py_exe = sys.executable.replace("pythonw.exe", "python.exe")
 
         ok = launch_interactive_windows(
-            title=f"Make Show — Mode {mode_letter}",
+            title=f"Create Movie — Mode {mode_letter}",
             cmd=[py_exe, runner],
             cwd=SCRIPTS_DIR,
             env=os.environ.copy(),
@@ -1050,7 +1249,7 @@ class MakeShowGui(CotBaseWindow):
         sys.stdout = Writer(self.log)
         try:
             from cot_core.make_show_core import run_batch_silent
-            run_batch_silent(
+            completed_movies = run_batch_silent(
                 root=root,
                 bpm=bpm,
                 skip_done=True,
@@ -1060,6 +1259,15 @@ class MakeShowGui(CotBaseWindow):
                 pause_event=self._pause_event,
                 log_cb=lambda s: self.log(s, "info"),
             )
+            from cot_core.batch_review import BatchMovieRegistry
+            registry = BatchMovieRegistry(root)
+            for source, movie in completed_movies or []:
+                registry.add_completed(source, movie)
+            self._batch_registry = registry
+            self._rendered_movie = registry.completed[-1].movie if registry.completed else None
+            self._batch_outcome = (len(registry.completed), 0, 0, self._stop_event.is_set())
+            if registry.completed and not self._stop_event.is_set():
+                self.post_ui(lambda: self.next_btn.configure(state="normal", text="Next: Review Batch Movies"))
             if self._stop_event.is_set():
                 self.log("Batch silent render stopped.", "info")
             else:
@@ -1070,14 +1278,39 @@ class MakeShowGui(CotBaseWindow):
             self.log(traceback.format_exc(), "error")
         finally:
             sys.stdout = old_stdout
-            self.after(0, self._finish)
+            self.post_ui(self._finish)
 
     def _finish(self):
+        self._running = False
         self.hide_progress()
         self.run_btn.configure(state="normal")
         self.pause_btn.configure(state="disabled", text="Pause")
-        self.stop_btn.configure(state="disabled")
-        self.set_status("Done")
+        self.stop_btn.configure(state="disabled", fg_color=("#B0B0B0", "#555555"))
+        if self._last_movie_mode in {"F", "B"}:
+            self.next_btn.configure(state="normal" if (self._batch_registry and self._batch_registry.completed) else "disabled",
+                                    text="Next: Review Batch Movies")
+            # A batch must not report 'single movie saved' merely because the
+            # previous job left a valid MP4 in _rendered_movie.
+            valid_last = bool(self._batch_registry and self._batch_registry.completed
+                              and self._rendered_movie == self._batch_registry.completed[-1].movie
+                              and os.path.isfile(self._rendered_movie))
+            self.play_btn.configure(state="normal" if valid_last else "disabled")
+            if self._batch_outcome is not None:
+                done, skipped, failed, stopped = self._batch_outcome
+                skipped_files = self._batch_skipped_files
+                omitted = f"{skipped_files} media file(s) omitted. " if skipped_files else ""
+                self.set_feedback("error" if failed else "warning" if stopped or skipped_files else "success",
+                    f"Batch finished: {done} created, {skipped} skipped, {failed} failed. "
+                    f"{omitted}"
+                    "Review the log and output folder for each movie.")
+            else:
+                self.set_feedback("warning", "Batch processing ended without confirmed counts; review the log")
+        elif self._rendered_movie and os.path.isfile(self._rendered_movie):
+            self.play_btn.configure(state="normal")
+            self.set_feedback("success", f"Movie created successfully: {self._rendered_movie}")
+        else:
+            self.play_btn.configure(state="disabled")
+            self.set_feedback("warning", "No completed movie confirmed; review the log if creation was attempted")
 
 
 if __name__ == "__main__":

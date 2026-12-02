@@ -1,4 +1,4 @@
-# YouTube Movie Toolkit User Guide v4.3.19
+# YouTube Video Toolkit User Guide v4.3.26
 
 See `README_SETUP.txt` for Windows installation. The launcher title shows the running version and **Running from:** identifies the installation. Use **Settings** for source/output folders, FFmpeg/FFprobe, optional local AI and YouTube connection settings. **Save and Close** applies the changes.
 
@@ -10,9 +10,15 @@ See `README_SETUP.txt` for Windows installation. The launcher title shows the ru
 4. Click **Play Finished Movie** to check the actual MP4. The timeline includes chronological stills and clips, with any included closing image last. Use only one supported `final.jpg`, `final.jpeg`, `final.png`, `final.webp`, `final.heic` or `final.heif` per trip. A separate `thumbnail.*` is for the YouTube thumbnail.
 5. Click **Next: Local Metadata** or **Create / Edit Local Metadata** to label the movie.
 
-For preparation before rendering, open **Prepare & Review Images / Clips**. Run **Analyze**, review its findings, and use **Enable Apply** and **Apply** to proceed. **Review / Exclude Media** is available for choosing items individually.
+For preparation before rendering, open **Prepare & Review Images / Clips**. Run **Analyze**, review its findings, and use **Enable Apply** and **Apply** to proceed. **Review / Exclude Media** is available for choosing items individually. If flipbook analysis reports unreadable clips, check the log for their paths. Restore the clips or exclude them from the source folder you plan to render before applying.
 
 ### Batch folders
+
+When a selected photo, video, or flipbook cannot be used, the batch logs its
+filename and continues with the other media in that folder. Check **Review
+Batch Movies** for movies with skipped media and the batch log for details.
+A folder with no usable media is reported as failed, and the batch continues
+to the next folder. Original files and saved exclusions stay in place.
 
 1. Open **Create Movies — Batch Folders**. Select the parent containing separate trip folders. Review exclusions for each trip and confirm render options.
 2. Click **Create Movie**, then inspect the per-trip outcomes. Use **Next: Review Batch Movies** for completed items. Each row shows the trip source and the exact finished MP4.
@@ -30,6 +36,16 @@ Open **Add / Replace / Remove Audio — One Movie** or **Add / Replace / Remove 
 3. Click **Save Local Metadata** and read the confirmation. A provisional draft can be saved before the movie exists. To send it to Upload, link the finished MP4 and save again. **Next: Upload to YouTube** opens the separate upload screen after a valid saved link.
 4. If Upload shows **SAVED DRAFTS NOT READY**, read the reason for the affected row. **Choose MP4 / Edit** lets you select the finished movie and save its metadata association. If the link points to a different file, confirm any change before approving the new file for upload.
 
+### Batch metadata for finished MP4s
+
+1. From **Local Metadata — Create / Edit**, click **Batch Metadata for Finished MP4s — Browse Folder**. You can also start in **Upload to YouTube → Browse Finished Movies Folder**.
+2. Choose the folder that directly contains the finished MP4s. Each file appears with its metadata and upload status. Already uploaded movies show a green ✔ status, and rows needing review or a fix show amber, so the remaining work stands out. The summary line counts uploaded and to-do movies. If you open the folder from Upload, the upload list also filters to that folder. **Show All Saved Movies** clears the filter.
+3. Click **Generate AI Metadata for Missing Drafts** to generate and save local drafts for every movie without linked metadata. Set up your local model in Settings first. The batch result dialog reports saved, skipped, failed and unprocessed movies. Existing linked drafts are preserved.
+4. Open **Review / Edit** on an AI draft, or **Author Metadata** to write a draft yourself. Review one movie at a time. **Review Next Pending (n)** opens the next unreviewed AI draft and continues to the next one after each save; **Decline / Cancel** stops the sequence. **Save Local Metadata** confirms the save in a dialog. **Decline / Cancel** leaves the saved draft as it was and discards any unsaved edits after confirmation. New batch AI drafts require this review save before they become eligible for upload.
+5. On the approved movie, click **Stage for Upload**. This checks that movie only in Upload. The batch window closes once Upload has opened; if Upload cannot open, the window stays so you keep your place. Review visibility and the upload declarations before approving the exact upload.
+
+This finished-folder tool is also the place to review batch metadata for movies created elsewhere. The advanced **Generate Batch Metadata** mode saves drafts from source folders without per-video approval; review those drafts in this tool.
+
 ### Optional local AI
 
 Start an OpenAI-compatible local model server. In **Settings**, choose **1. Use Local LLM (optional AI)**, enter the endpoint or choose **Find**, select a model and click **Test Local LLM Response**. Choose **Save and Close** after checking the result. Use **2. Manual only (no AI)** to keep the local draft workflow entirely manual.
@@ -39,10 +55,12 @@ In the local editor, enter factual notes and any video-specific instructions bef
 ## Upload the exact reviewed movie
 
 1. Open **Upload to YouTube**. Check only the intended ready MP4 rows. Use **Play Selected Movie** with one movie selected if needed.
-2. Set the target visibility (**Private**, **Unlisted** or **Public**) and verify the audience, paid promotion, altered-content disclosure and license. A description written with AI does not by itself determine whether the uploaded *video* contains realistic synthetic media.
+2. Set the target visibility (**Private**, **Unlisted** or **Public**) and verify the audience, paid promotion, altered-content disclosure and license. Audience, disclosure and license start as your choices from the last upload (they start blank the first time); confirm them for this movie. Visibility and paid promotion are not remembered. A description written with AI does not by itself determine whether the uploaded *video* contains realistic synthetic media.
 3. Check **I reviewed the selected movies, metadata, and upload settings.** Use **Dry run: show exact selected uploads, without contacting YouTube** for an offline review.
 4. Choose **Upload Selected Movies**. In **Review Exact YouTube Uploads**, inspect the intended channel, each exact movie and its final settings. Click **Approve Exact Uploads** when ready.
-5. Wait for the status or a confirmed YouTube ID. **Stop Upload** requests a stop. A write already sent to YouTube can remain unresolved. Click **Check Earlier Upload** to see which movie and channel to check in YouTube Studio → Content. Choose **Video is missing — allow retry** if you checked that channel and the movie is absent. Choose **I found the video** if it is present, then enter its video ID. Choose **Cancel** if you are unsure. **Next: Manage Live** opens the separate posted-video editor.
+5. Wait for the status or a confirmed YouTube ID. **Stop Upload** requests a stop. A write already sent to YouTube can remain unresolved. Click **Check Earlier Upload** to see which movie and channel to check in YouTube Studio → Content. Choose **Video is missing — allow retry** if you checked that channel and the movie is absent. Choose **I found the video** if it is present, then enter its video ID. Choose **Cancel** if you are unsure. **Next: Manage Live** opens the separate posted-video editor. **Open Local Metadata / Link MP4** returns to Local Metadata and closes Upload; if movies are checked it asks first, because checked movies, visibility and approval are cleared.
+
+If a tool reports that its window did not open, wait for it to finish loading and try again; the launcher allows up to 60 seconds. While a tool hands off to the next (for example Create Movie to Local Metadata to Upload) the launcher stays hidden and reappears when the last tool closes.
 
 A row marked **Legacy upload history needs confirmation** needs a different review. Compare the exact movie with the existing record in YouTube Studio and use **Resolve Legacy History**. Use **Cancel** if you cannot establish whether the older record is the same movie. If several drafts reference the exact same MP4, fix the affected links before uploading. Distinct MP4s can have the same trip display name.
 

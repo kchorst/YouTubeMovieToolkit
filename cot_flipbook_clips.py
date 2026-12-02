@@ -1,10 +1,20 @@
 import os
 import sys
+import hashlib
 import json
 import argparse
-import subprocess
+from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
+
+from cot_core.file_lock import file_lock
+from cot_core.last_run_utils import write_json_atomic
+from cot_core.media_selections import is_generated_movie, read_exclusions, normalize_exclusion, report_skipped_media
+from cot_core.media_timestamps import VideoProbeError, probe_video
+from cot_core.media_prep_stop import MediaPrepStop
+from cot_core.media_prep_terminal import ANALYSIS_WARNING_PREFIX
+from cot_core.movie_artifact import OutputTransaction, validate_movie
+from cot_core.process_utils import ProcessStopped, ProcessTimedOut, run_process
 
 
 try:
@@ -16,7 +26,14 @@ except Exception:
 
 EXCLUDE_DIR_NAME = "Exclude"
 COT_DIR_NAME = ".cot"
-VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi"}
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
+DEFAULT_FLIPBOOK_SECONDS = 8.0
+DEFAULT_FLIPBOOK_FPS = 30.0
+CACHE_VERSION = 2
+
+
+class MediaChangedError(ValueError):
+    """The bytes could not be verified against an unchanged source."""
 
 
 def _now_iso() -> str:
@@ -35,109 +52,103 @@ def _ensure_dir(p: str) -> None:
 
 
 def _iter_video_files(project_root: str) -> List[str]:
-    out: List[str] = []
-    for cur, dirnames, filenames in os.walk(project_root):
-        parts = {p.lower() for p in cur.split(os.sep) if p}
-        if EXCLUDE_DIR_NAME.lower() in parts or COT_DIR_NAME.lower() in parts:
-            dirnames[:] = []
-            continue
-
-        dirnames[:] = [d for d in dirnames if d.lower() not in (EXCLUDE_DIR_NAME.lower(), COT_DIR_NAME.lower())]
-
-        for f in filenames:
-            ext = os.path.splitext(f)[1].lower()
-            if ext in VIDEO_EXTS:
-                out.append(os.path.join(cur, f))
-
-    out.sort(key=lambda p: os.path.basename(p).lower())
-    return out
+    files = []
+    for current, dirs, names in os.walk(project_root):
+        dirs[:] = [name for name in dirs if name.casefold() != "exclude" and not name.startswith(".")]
+        files.extend(os.path.join(current, name) for name in names
+                     if Path(name).suffix.casefold() in VIDEO_EXTS and not is_generated_movie(name)
+                     and os.path.isfile(os.path.join(current, name)))
+    return sorted(files, key=lambda path: (normalize_exclusion(_safe_relpath(path, project_root)), path))
 
 
 def _find_ffmpeg() -> str:
-    # Prefer c:\ffmpeg\bin\ffmpeg.exe if present (matches your typical setup)
-    candidate = r"C:\ffmpeg\bin\ffmpeg.exe"
-    if os.path.isfile(candidate):
-        return candidate
-    return "ffmpeg"
+    from cot_core.video_audio_core import find_ffmpeg
+    return find_ffmpeg()
 
 
 def _find_ffprobe(ffmpeg_path: str) -> str:
-    if ffmpeg_path.lower().endswith("ffmpeg.exe"):
-        p = os.path.join(os.path.dirname(ffmpeg_path), "ffprobe.exe")
-        if os.path.isfile(p):
-            return p
-    return "ffprobe"
+    from cot_core.video_audio_core import find_ffprobe
+    result = find_ffprobe()
+    if result != "ffprobe":
+        return result
+    sibling = Path(ffmpeg_path).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+    return str(sibling) if sibling.is_file() else result
 
 
-def _probe_duration_sec(ffprobe: str, video_path: str) -> Optional[float]:
-    cmds = (
-        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video_path],
-        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", video_path],
-    )
-    for cmd in cmds:
+def _state_path(project_root):
+    return Path(project_root) / COT_DIR_NAME / "flipbook.json"
+
+
+def _load_flipbook_state(project_root) -> dict:
+    path = _state_path(project_root)
+    if path.is_file():
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            if r.returncode != 0:
-                continue
-            token = (r.stdout or "").strip().split()[0] if (r.stdout or "").strip() else ""
-            if not token:
-                continue
-            return float(token)
-        except Exception:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if (isinstance(state, dict) and state.get("version") == CACHE_VERSION
+                    and isinstance(state.get("clips"), dict)):
+                return state
+        except (ValueError, OSError):
+            pass
+    # Older caches remain on disk. Their input bytes and timing cannot be
+    # established, so normal preparation regenerates them from the originals.
+    return {"version": CACHE_VERSION, "clips": {}}
+
+
+def _file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _fingerprint(path, *, stop_event=None):
+    digest = hashlib.sha256()
+    # Windows can report different metadata through stat and fstat for an
+    # unchanged file. Check the pathname and the open handle independently.
+    path_before = _file_stamp(os.stat(path))
+    with open(path, "rb") as stream:
+        handle_before = _file_stamp(os.fstat(stream.fileno()))
+        while block := stream.read(1024 * 1024):
+            if stop_event is not None and stop_event.is_set():
+                raise ProcessStopped()
+            digest.update(block)
+        if (handle_before != _file_stamp(os.fstat(stream.fileno()))
+                or path_before != _file_stamp(os.stat(path))):
+            raise MediaChangedError(f"Media changed while reading: {path}")
+    return digest.hexdigest()
+
+
+def _cache_path(project_root, source_name, digest, settings):
+    identity = json.dumps([source_name, digest, settings], sort_keys=True, ensure_ascii=False)
+    key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return Path(project_root) / COT_DIR_NAME / "flipbook" / f"{key}__flipbook.mp4"
+
+
+def indexed_flipbooks(project_root, *, stop_event=None, skipped_media=None):
+    """Read only intact cache entries owned by a currently selected original."""
+    root = Path(project_root).resolve()
+    cache_root = root / COT_DIR_NAME / "flipbook"
+    excluded = read_exclusions(project_root)
+    entries = _load_flipbook_state(root)["clips"]
+    for source in _iter_video_files(str(root)):
+        rel = Path(source).relative_to(root).as_posix()
+        row = entries.get(rel)
+        if normalize_exclusion(rel) in excluded or not isinstance(row, dict):
             continue
-    return None
-
-
-def _load_project_state(project_root: str) -> Dict:
-    cot_dir = os.path.join(project_root, COT_DIR_NAME)
-    state_path = os.path.join(cot_dir, "curation.json")
-    if os.path.isfile(state_path):
+        if not all(key in row for key in ("sha256", "output_sha256", "settings", "seconds", "dest")):
+            continue
+        resolved = _cache_path(root, rel, row["sha256"], row["settings"])
+        if (not resolved.resolve().is_relative_to(cache_root)
+                or row["dest"] != resolved.relative_to(root).as_posix() or not resolved.is_file()):
+            continue
         try:
-            with open(state_path, "r", encoding="utf-8") as f:
-                return json.load(f) or {}
-        except Exception:
-            return {}
-    return {}
-
-
-def _save_project_state(project_root: str, state: Dict) -> None:
-    cot_dir = os.path.join(project_root, COT_DIR_NAME)
-    _ensure_dir(cot_dir)
-    state_path = os.path.join(cot_dir, "curation.json")
-    with open(state_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
-
-
-def _load_flipbook_state(project_root: str) -> Dict:
-    cot_dir = os.path.join(project_root, COT_DIR_NAME)
-    state_path = os.path.join(cot_dir, "flipbook.json")
-    if os.path.isfile(state_path):
-        try:
-            with open(state_path, "r", encoding="utf-8") as f:
-                st = json.load(f) or {}
-            return st if isinstance(st, dict) else {}
-        except Exception:
-            return {}
-
-    legacy = _load_project_state(project_root)
-    if isinstance(legacy, dict):
-        legacy_fb = legacy.get("flipbook")
-        if isinstance(legacy_fb, dict):
-            migrated = {"version": 1, "clips": legacy_fb.get("clips", {})}
-            try:
-                _save_flipbook_state(project_root, migrated)
-            except Exception:
-                pass
-            return migrated
-    return {"version": 1, "clips": {}}
-
-
-def _save_flipbook_state(project_root: str, state: Dict) -> None:
-    cot_dir = os.path.join(project_root, COT_DIR_NAME)
-    _ensure_dir(cot_dir)
-    state_path = os.path.join(cot_dir, "flipbook.json")
-    with open(state_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+            if row["sha256"] != _fingerprint(source, stop_event=stop_event):
+                continue
+            if row["output_sha256"] != _fingerprint(resolved, stop_event=stop_event):
+                continue
+        except (MediaChangedError, OSError) as exc:
+            if skipped_media is None:
+                raise
+            report_skipped_media(skipped_media, rel, str(exc))
+            continue
+        yield str(resolved), source, row
 
 
 def _choose_project(root: str) -> Optional[str]:
@@ -198,217 +209,147 @@ def _prompt_float(prompt: str, default: float, *, min_value: float = 0.0, max_va
 
 
 def build_flipbook(
-    *,
-    ffmpeg: str,
-    ffprobe: str,
-    src: str,
-    dest: str,
-    out_sec: float,
-    out_fps: float,
-    width: int,
-    height: int,
-    overwrite: bool,
-    dry_run: bool,
+    *, ffmpeg: str, ffprobe: str, src: str, dest: str,
+    out_sec: float, out_fps: float, width: int, height: int, overwrite: bool,
+    dry_run: bool, stop_event=None, pause_event=None, source_duration=None,
 ) -> Tuple[bool, str]:
-    dur = _probe_duration_sec(ffprobe, src)
-    if not dur or dur <= 0.1:
-        return False, "could not probe duration"
-
-    # Time-compress the full clip down to out_sec, then downsample to out_fps.
-    # This preserves a smooth-looking cadence (8fps really looks like 8fps), while still summarizing the entire clip.
-    if out_sec <= 0.1 or out_fps <= 0.1:
-        return False, "invalid out_sec/out_fps"
-
-    speed = dur / out_sec
-    if speed < 1.0:
-        speed = 1.0
-    if speed > 200.0:
-        speed = 200.0
-
-    vf = (
-        f"setpts=PTS/{speed:.6f},"
-        f"fps={out_fps:.6f},"
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
-        "format=yuv420p"
-    )
-
-    cmd = [
-        ffmpeg,
-        "-y" if overwrite else "-n",
-        "-i",
-        src,
-        "-an",
-        "-vf",
-        vf,
-        "-frames:v",
-        str(int(round(out_sec * out_fps))),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "22",
-        dest,
-    ]
-
-    if dry_run:
-        return True, f"dry-run (speed={speed:.3f}x, frames={int(round(out_sec * out_fps))})"
-
+    if not 0.1 < out_sec <= 60 or not 0.1 < out_fps <= 60:
+        return False, "invalid flipbook duration or frame rate"
     try:
-        _ensure_dir(os.path.dirname(dest))
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            err = (r.stderr or "").strip()
-            return False, err[-800:] if err else f"ffmpeg rc={r.returncode}"
+        original_seconds = source_duration
+        if original_seconds is None:
+            original_seconds, _ = probe_video(src, ffprobe=ffprobe, stop_event=stop_event)
+        duration = min(original_seconds, out_sec)
+        speed = original_seconds / duration
+        frames = max(1, round(duration * out_fps))
+        if dry_run:
+            return True, f"dry-run (speed={speed:.3f}x, frames={frames})"
+
+        filters = (f"setpts=(PTS-STARTPTS)/{speed:.12f},fps={out_fps:.6f}:round=near,"
+                   f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                   f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p")
+        with OutputTransaction(dest, overwrite=overwrite) as transaction:
+            args = [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-progress", "pipe:1", "-y", "-i", src, "-an",
+                    "-vf", filters, "-frames:v", str(frames), "-c:v", "libx264",
+                    "-preset", "veryfast", "-crf", "22", str(transaction.stage)]
+            result = run_process(args, stop_event=stop_event, pause_event=pause_event)
+            if result.returncode:
+                return False, result.stderr.strip()[-1200:] or f"FFmpeg exit code {result.returncode}"
+            validate_movie(transaction.stage, ffprobe=ffprobe, expected_duration=duration,
+                           expected_audio=False, duration_tolerance=2 / out_fps, stop_event=stop_event)
+            transaction.commit(stop_event=stop_event)
         return True, f"ok (speed={speed:.3f}x)"
-    except Exception as e:
-        return False, str(e)
+    except ProcessStopped:
+        raise
+    except (OSError, ValueError) as exc:
+        return False, str(exc)
 
 
 def process_project(
-    project_root: str,
-    *,
-    out_sec: float,
-    out_fps: float,
-    width: int,
-    height: int,
-    overwrite: bool,
-    dry_run: bool,
+    project_root: str, *, out_sec: float = DEFAULT_FLIPBOOK_SECONDS,
+    out_fps: float = DEFAULT_FLIPBOOK_FPS, width: int, height: int, overwrite: bool,
+    dry_run: bool, stop_event=None, pause_event=None, skipped_media=None,
 ) -> None:
-    print("\n  Flipbook Clips — Backlog Crusher")
-    if dry_run:
-        print("  Mode: DRY-RUN / ANALYSIS (no ffmpeg will be executed, no files will be written)")
-    print(f"  Project: {project_root}")
-
+    root = Path(project_root).resolve()
     ffmpeg = _find_ffmpeg()
     ffprobe = _find_ffprobe(ffmpeg)
-
-    vids = _iter_video_files(project_root)
-    if not vids:
-        print("\n  No video clips found under this project folder.")
+    excluded = read_exclusions(str(root))
+    settings = {"out_sec": float(out_sec), "out_fps": float(out_fps), "width": width, "height": height}
+    clips = [path for path in _iter_video_files(str(root))
+             if normalize_exclusion(_safe_relpath(path, str(root))) not in excluded]
+    print(f"Preparing {len(clips)} selected video clip(s) in {root}", flush=True)
+    if dry_run:
+        unreadable = 0
+        for path in clips:
+            try:
+                seconds, _ = probe_video(path, ffprobe=ffprobe, stop_event=stop_event)
+            except (VideoProbeError, ProcessTimedOut) as exc:
+                unreadable += 1
+                print(f"  WARNING: {exc}", flush=True)
+                continue
+            print(f"  {_safe_relpath(path, str(root))}: {seconds:.2f}s → {min(seconds, out_sec):.2f}s", flush=True)
+        if unreadable:
+            print(
+                f"{ANALYSIS_WARNING_PREFIX} {unreadable} of {len(clips)} selected clips could not be read. "
+                "See the log for file paths. Restore the clips or use Review / Exclude Media before Apply.",
+                flush=True,
+            )
         return
 
-    print(f"\n  Found {len(vids)} clip(s).")
-
-    fb_state = _load_flipbook_state(project_root)
-    fb_state = fb_state if isinstance(fb_state, dict) else {"version": 1, "clips": {}}
-    fb_state.setdefault("version", 1)
-    fb_state.setdefault("clips", {})
-
-    flip_root = os.path.join(project_root, COT_DIR_NAME, "flipbook")
-
-    updated = 0
-    skipped = 0
-    errors = 0
-
-    for i, src in enumerate(vids, 1):
-        rel = _safe_relpath(src, project_root)
-        rel_noext = os.path.splitext(rel)[0]
-        dest = os.path.join(flip_root, rel_noext + "__flipbook.mp4")
-
-        print(f"  [{i}/{len(vids)}] {rel} ...", end=" ")
-
-        try:
-            st = os.stat(src)
-            src_mtime = int(st.st_mtime)
-            src_size = int(st.st_size)
-        except Exception:
-            src_mtime = None
-            src_size = None
-
-        settings_key = {
-            "out_sec": float(out_sec),
-            "out_fps": float(out_fps),
-            "width": int(width),
-            "height": int(height),
-        }
-
-        prev = fb_state.get("clips", {}).get(rel)
-        if (not overwrite) and os.path.isfile(dest) and isinstance(prev, dict):
-            prev_settings = prev.get("settings") if isinstance(prev.get("settings"), dict) else {}
-            same_settings = (
-                float(prev_settings.get("out_sec", -1)) == float(out_sec)
-                and float(prev_settings.get("out_fps", -1)) == float(out_fps)
-                and int(prev_settings.get("width", -1)) == int(width)
-                and int(prev_settings.get("height", -1)) == int(height)
-            )
-            same_src = (
-                (prev.get("src_mtime") == src_mtime if src_mtime is not None else False)
-                and (prev.get("src_size") == src_size if src_size is not None else False)
-            )
-            if same_settings and same_src:
-                print("skipped (up-to-date)")
-                skipped += 1
+    state_path = _state_path(root)
+    with file_lock(state_path.with_suffix(".lock")):
+        previous = _load_flipbook_state(root)["clips"]
+        current = {}
+        for path in clips:
+            if stop_event is not None and stop_event.is_set():
+                raise ProcessStopped()
+            rel = Path(path).relative_to(root).as_posix()
+            try:
+                fingerprint = _fingerprint(path, stop_event=stop_event)
+            except (MediaChangedError, OSError) as exc:
+                if skipped_media is None:
+                    raise
+                report_skipped_media(skipped_media, rel, str(exc))
                 continue
-
-        if (not overwrite) and os.path.isfile(dest) and not isinstance(prev, dict):
-            print("skipped (exists)")
-            skipped += 1
-            continue
-
-        ok, msg = build_flipbook(
-            ffmpeg=ffmpeg,
-            ffprobe=ffprobe,
-            src=src,
-            dest=dest,
-            out_sec=out_sec,
-            out_fps=out_fps,
-            width=width,
-            height=height,
-            overwrite=overwrite,
-            dry_run=dry_run,
-        )
-
-        if ok:
-            print("analyzed" if dry_run else "done")
-            updated += 1
-            fb_state["clips"][rel] = {
-                "src": rel,
-                "dest": _safe_relpath(dest, project_root),
-                "src_mtime": src_mtime,
-                "src_size": src_size,
-                "settings": settings_key,
-                "updated_at": _now_iso(),
-                "note": msg,
-            }
-        else:
-            print("ERROR")
-            errors += 1
-            fb_state["clips"][rel] = {
-                "src": rel,
-                "dest": _safe_relpath(dest, project_root),
-                "src_mtime": src_mtime,
-                "src_size": src_size,
-                "settings": settings_key,
-                "updated_at": _now_iso(),
-                "error": msg,
-            }
-
-        # Write state incrementally so long runs don't lose work
-        fb_state["updated_at"] = _now_iso()
-        _save_flipbook_state(project_root, fb_state)
-
-    if dry_run:
-        print(
-            f"\n  Dry-run analysis complete: {updated} analyzed, {skipped} skipped, {errors} errors.\n"
-            f"  Output folder (would be): {flip_root}"
-        )
-    else:
-        print(
-            f"\n  Flipbook complete: {updated} processed, {skipped} skipped, {errors} errors.\n"
-            f"  Output folder: {flip_root}"
-        )
+            destination = _cache_path(root, rel, fingerprint, settings)
+            cache_root = root / COT_DIR_NAME / "flipbook"
+            if not destination.resolve().is_relative_to(cache_root):
+                raise ValueError(f"Flipbook cache is outside the project workspace: {destination}")
+            target_rel = destination.relative_to(root).as_posix()
+            known = previous.get(rel, {})
+            cached = False
+            if not overwrite and isinstance(known, dict) and known.get("dest") == target_rel and destination.is_file():
+                try:
+                    cached = known.get("output_sha256") == _fingerprint(destination, stop_event=stop_event)
+                except (MediaChangedError, OSError):
+                    if skipped_media is None:
+                        raise
+            if cached:
+                current[rel] = known
+                print(f"  {rel}: up to date", flush=True)
+                continue
+            try:
+                seconds, _ = probe_video(path, ffprobe=ffprobe, stop_event=stop_event)
+            except (VideoProbeError, ProcessTimedOut) as exc:
+                if skipped_media is None:
+                    raise
+                report_skipped_media(skipped_media, rel, str(exc))
+                continue
+            ok, detail = build_flipbook(ffmpeg=ffmpeg, ffprobe=ffprobe, src=path, dest=str(destination),
+                                        out_sec=out_sec, out_fps=out_fps, width=width, height=height,
+                                        overwrite=True, dry_run=False, stop_event=stop_event,
+                                        pause_event=pause_event, source_duration=seconds)
+            if not ok:
+                if skipped_media is None:
+                    raise RuntimeError(f"Could not prepare flipbook for {rel}: {detail}")
+                report_skipped_media(skipped_media, rel, f"Could not prepare flipbook: {detail}")
+                continue
+            try:
+                if fingerprint != _fingerprint(path, stop_event=stop_event):
+                    raise MediaChangedError(f"Original video changed during flipbook conversion: {rel}")
+                output_hash = _fingerprint(destination, stop_event=stop_event)
+            except (MediaChangedError, OSError) as exc:
+                if skipped_media is None:
+                    raise
+                report_skipped_media(skipped_media, rel, str(exc))
+                continue
+            current[rel] = {"src": rel, "dest": target_rel, "sha256": fingerprint,
+                            "output_sha256": output_hash,
+                            "settings": settings, "seconds": min(seconds, out_sec)}
+            print(f"  {rel}: {detail}", flush=True)
+        if stop_event is not None and stop_event.is_set():
+            raise ProcessStopped()
+        write_json_atomic(str(state_path), {"version": CACHE_VERSION, "clips": current})
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Flipbook Clips — generate flipbook-summary MP4s from clips (default 6s @ 24fps).",
+        description="Flipbook Clips — generate flipbook-summary MP4s from clips (default 8s @ 30fps).",
     )
     parser.add_argument("--root", default=None, help="Root pictures folder (defaults to PICTURES_DIR from cot_config.json, else ~/Pictures)")
     parser.add_argument("--project", default=None, help="Project folder name under --root, or an absolute path to a project folder")
-    parser.add_argument("--out-sec", type=float, default=6.0, help="Output duration per clip in seconds")
-    parser.add_argument("--out-fps", type=float, default=24.0, help="Output playback FPS")
+    parser.add_argument("--out-sec", type=float, default=DEFAULT_FLIPBOOK_SECONDS, help="Maximum output duration per clip in seconds")
+    parser.add_argument("--out-fps", type=float, default=DEFAULT_FLIPBOOK_FPS, help="Output playback FPS")
     parser.add_argument("--width", type=int, default=1920, help="Output width")
     parser.add_argument("--height", type=int, default=1080, help="Output height")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing flipbook MP4s")
@@ -441,14 +382,12 @@ def main() -> None:
     if is_tty and (not out_sec_was_set):
         out_sec = _prompt_float("  Enter output length (seconds)", out_sec, min_value=1.0, max_value=60.0)
 
-    if not os.path.isdir(root):
+    if not os.path.isabs(args.project or "") and not os.path.isdir(root):
         print(f"\n  ERROR: Folder not found: {root}")
         raise SystemExit(1)
 
     if args.project:
-        project = args.project
-        if not (os.path.isabs(project) and os.path.isdir(project)):
-            project = os.path.join(root, project)
+        project = args.project if os.path.isabs(args.project) else os.path.join(root, args.project)
         if not os.path.isdir(project):
             print(f"\n  ERROR: Project folder not found: {project}")
             raise SystemExit(1)
@@ -460,6 +399,7 @@ def main() -> None:
             height=args.height,
             overwrite=bool(args.overwrite),
             dry_run=bool(args.dry_run),
+            stop_event=MediaPrepStop.from_environment(),
         )
         return
 
@@ -482,6 +422,7 @@ def main() -> None:
             height=args.height,
             overwrite=bool(args.overwrite),
             dry_run=bool(args.dry_run),
+            stop_event=MediaPrepStop.from_environment(),
         )
 
         again = input("\n  Run another project? (y/N): ").strip().lower()
@@ -492,6 +433,13 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
+    except ProcessStopped:
+        print("Flipbook preparation stopped.", flush=True)
+        raise SystemExit(130)
+    except VideoProbeError as exc:
+        print(f"  ERROR: {exc}", file=sys.stderr, flush=True)
+        print("  Restore the clip or use Review / Exclude Media before applying again.", file=sys.stderr, flush=True)
+        raise SystemExit(1)
     except KeyboardInterrupt:
         print("\n\n  Cancelled.")
         raise SystemExit(1)

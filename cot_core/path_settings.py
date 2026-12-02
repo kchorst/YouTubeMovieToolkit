@@ -159,3 +159,21 @@ def discover_audio_prep_suite(start_dir: str | None = None) -> str:
         if looks_like_audio_prep_suite(p):
             return str(p.resolve())
     return ""
+
+
+def display_local_path(value: str, *, windows: bool | None = None) -> str:
+    """Display local filesystem paths using platform-native separators.
+
+    Windows accepts both separators, but file-picker/settings fields should be
+    consistently Windows-style. Do not modify URLs, model endpoints, or bare
+    executable commands (e.g. `ffmpeg`).
+    """
+    import ntpath
+    path = str(value or '').strip()
+    if windows is None:
+        windows = os.name == 'nt'
+    if not path or not windows or '://' in path:
+        return path
+    if '/' in path or '\\' in path:
+        return ntpath.normpath(path)
+    return path

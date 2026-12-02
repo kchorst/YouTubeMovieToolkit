@@ -1,4 +1,67 @@
-# QA report v4.3.19
+# QA report v4.3.26
+
+Changed modules were compiled and the process-liveness and handoff-marker helpers were exercised offline. The launcher handoff, ready-signal retry, batch window, colour coding, Review Next Pending and remembered upload declarations were not exercised in a native Windows session and no live YouTube upload was run. Please verify those on Windows.
+
+## QA report v4.3.25
+
+Offline checks verified the batch progress starts at zero and reaches completion with a simulated model failure. Native Windows layout and animation were not exercised.
+
+## QA report v4.3.24
+
+Offline Linux checks compiled the changed modules and exercised the folder
+workflow with simulated widgets and model responses, real CSV persistence, and
+the upload eligibility checks. The scenario used MP4s directly in a folder,
+two render versions, an existing legacy draft, an uppercase MP4 extension,
+a nested MP4, and a simulated model failure. Checks confirmed per-movie
+continuation, preservation of saved metadata, exclusion of unreviewed drafts,
+and staging of one exact movie after the simulated review save.
+
+Native Windows dialog layout, a real local model session, and a live YouTube
+upload were not exercised for this release.
+
+## QA record for v4.3.23
+
+Linux verification covered a 20-folder batch with real FFmpeg, mixed photo and
+video sources, shared music, damaged media inside a usable trip, and a trip with
+no usable media. Additional checks covered unprepared and failed flipbooks,
+the normal-speed video path, a damaged final image, exact counts for the
+remaining frames, and preserved originals and saved exclusions. Native Windows
+desktop verification is pending.
+
+## v4.3.22 record
+
+The Windows batch log showed 21 projects rejected by one flipbook file-change
+check. A regression test reproduced a false rejection with stable bytes and
+different pathname and handle timestamps. The corrected digest passed the same
+test and still rejected a changed or replaced file. The 20-folder batch exercise
+used real FFmpeg and the same simulated timestamp difference. Native Windows
+verification is pending.
+
+## v4.3.21 record
+
+Linux tests reproduced the v4.3.20 failure using MP4 files with the index atom
+removed. Media Prep Analyze checked all 246 clips, listed both unreadable files,
+and preserved the original bytes and exclusion selections. A streamed GUI
+controller test verified the warning and log path. Flipbook Apply reported the
+bad input and prepared the healthy clip after explicit exclusion. Cancellation
+kept its separate exit status. Native Windows verification is pending.
+
+## v4.3.20 record
+
+Reproduced the v4.3.19 Media Prep failure under Linux with a terminal reporting
+itself as interactive while returning EOF on the first read. Tested the corrected
+package with the reported curation arguments, an absolute source path containing
+spaces and an ampersand, a missing configured Pictures root, a relative project
+path, and missing-project errors.
+
+The terminal wrapper and redirected Media Prep entry points passed Analyze and
+Apply with actual photo analysis and a synthetic FFmpeg clip. Analyze left
+exclusions and flipbook outputs unapplied. Apply created exclusion selections
+and a playable cached flipbook, preserved original file bytes, and returned the
+Create Movie handoff status when selected. The rerun reused the flipbook cache.
+Native Windows console and desktop acceptance remain pending.
+
+## v4.3.19 record
 
 Real Tk tests cover clearing a single missing upload, selecting a confirmed attempt and recording its existing video ID, and cancelling without changing an attempt.
 

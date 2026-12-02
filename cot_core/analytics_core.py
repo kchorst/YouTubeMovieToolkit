@@ -11,7 +11,8 @@ def _ensure_repo_root_on_path() -> str:
     return repo_root
 
 
-def run_analytics(*, reload_module: bool = True, log_cb: Optional[Callable[[str], None]] = None) -> None:
+def run_analytics(*, reload_module: bool = True, log_cb: Optional[Callable[[str], None]] = None,
+                  cancel_event=None) -> None:
     """Prompt-free entrypoint to pull analytics (same behavior as cot_analytics.run_analytics())."""
     _ensure_repo_root_on_path()
 
@@ -22,7 +23,7 @@ def run_analytics(*, reload_module: bool = True, log_cb: Optional[Callable[[str]
     if reload_module:
         importlib.reload(cot_analytics)
 
-    cot_analytics.run_analytics()
+    cot_analytics.run_analytics(cancel_event=cancel_event)
 
 
 def show_leaderboard(*, reload_module: bool = True, log_cb: Optional[Callable[[str], None]] = None) -> None:
@@ -36,7 +37,7 @@ def show_leaderboard(*, reload_module: bool = True, log_cb: Optional[Callable[[s
     if reload_module:
         importlib.reload(cot_analytics)
 
-    csv_path = cot_analytics.ANALYTICS_CSV()
+    csv_path = cot_analytics.ANALYTICS_CSV
     if not os.path.isfile(csv_path):
         raise FileNotFoundError(f"No analytics.csv found at: {csv_path}")
 

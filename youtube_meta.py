@@ -54,6 +54,7 @@
 # ------------------------------------------------------------
 
 import os
+from cot_core.upload_identity import normal_path
 import csv
 import re
 import time
@@ -62,29 +63,46 @@ from cot_core.local_llm import chat_url_from_base, discover_local_llm, get_model
 import json
 import tkinter as tk
 from tkinter import filedialog
-from googleapiclient.errors import HttpError
+try:
+    from googleapiclient.errors import HttpError
+except ImportError:
+    # Local metadata generation must not depend on YouTube API packages.
+    class HttpError(Exception):
+        pass
 import argparse
 
 # Force UTF-8 stdout on Windows
 import sys as _sys_utf8
-if _sys_utf8.platform == "win32" and hasattr(_sys_utf8.stdout, "reconfigure"):
+if _sys_utf8.platform == "win32" and getattr(_sys_utf8, "stdout", None) is not None:
     try:
         _sys_utf8.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except AttributeError:
+    except (AttributeError, OSError, ValueError):
         pass
 
+# Inline terminal editing is initialized ONLY when interactive input is needed.
+# Initializing pyreadline3 during import crashes console-free Windows GUI workers
+# with OSError: [Errno 22] Invalid argument.
+readline = None
+HAS_READLINE = False
 
-# Inline editing with pre-populated fields
-try:
-    import readline
-    HAS_READLINE = True
-except ImportError:
+
+def _init_terminal_readline():
+    global readline, HAS_READLINE
+    if readline is not None:
+        return HAS_READLINE
     try:
-        from pyreadline3 import Readline
-        readline = Readline()
-        HAS_READLINE = True
-    except ImportError:
-        HAS_READLINE = False
+        import readline as native_readline
+        readline = native_readline
+        HAS_READLINE = hasattr(readline, "set_pre_input_hook")
+    except (ImportError, OSError, ValueError):
+        if _sys_utf8.platform == "win32" and getattr(_sys_utf8, "stdin", None) is not None:
+            try:
+                from pyreadline3 import Readline
+                readline = Readline()
+                HAS_READLINE = hasattr(readline, "set_pre_input_hook")
+            except (ImportError, OSError, ValueError):
+                HAS_READLINE = False
+    return HAS_READLINE
 
 
 # ------------------------------------------------------------
@@ -99,7 +117,7 @@ if _SCRIPTS_DIR not in _sys.path:
 
 try:
     import cot_config as _cfg
-    _cfg.load()
+    _cfg.load(gui_mode=True)  # importing a module must never launch an interactive wizard
 except ImportError:
     _cfg = None
 
@@ -109,7 +127,7 @@ def _c(key, default=None):
 
 # Paths — read at call time so wizard changes take effect
 def PICTURES_DIR():    return _c("PICTURES_DIR", "")
-def OUTPUT_DIR():      return _c("OUTPUT_DIR", "")
+def OUTPUT_DIR():      return os.environ.get("COT_OUTPUT_DIR") or _c("OUTPUT_DIR", "")
 def CSV_PATH():        return _c("CSV_PATH", "")
 def SCRIPTS_DIR():     return _c("SCRIPTS_DIR", os.path.dirname(os.path.abspath(__file__)))
 
@@ -138,9 +156,9 @@ _LLM_CONFIRMED = False
 
 # Max tokens
 MAX_TOKENS_HEARTBEAT  = 5
-MAX_TOKENS_TITLE_DESC = 400
-MAX_TOKENS_TAGS       = 120
-CALL_DELAY_SECONDS    = 1.5
+MAX_TOKENS_TITLE_DESC = 320
+MAX_TOKENS_TAGS       = 100
+CALL_DELAY_SECONDS    = 0.0  # Local LLM servers do not need rate-limit delays
 
 # YouTube defaults — read from config
 def YT_CATEGORY():         return _c("YT_CATEGORY", "19")
@@ -178,7 +196,9 @@ CSV_FIELDS = [
     "location",             # Extracted from folder name
     "comments",             # allow
     "publish_time",         # immediate
-    "folder_name",          # Internal — pipeline tracking
+    "folder_name",          # Human-readable label, NOT upload identity
+    "source_folder",        # Exact source folder, independent of display name
+    "movie_id",             # Stable draft/movie upload identity
 ]
 
 
@@ -226,13 +246,41 @@ def extract_part_number(folder_name):
     return None
 
 
+SOURCE_MEDIA_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff",
+                           ".heic", ".heif", ".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
+
+
+def _contains_source_media(folder):
+    """Find actual inputs, including nested media; never count generated MP4s."""
+    from cot_core.media_selections import is_generated_movie
+    if not os.path.isdir(folder):
+        return False
+    for current, dirs, filenames in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d.casefold() not in
+                   {"exclude", "output", "outputs", "temp", "youtubevideos", "__pycache__"}]
+        for filename in filenames:
+            if (not filename.startswith(".") and
+                    os.path.splitext(filename)[1].lower() in SOURCE_MEDIA_EXTENSIONS and
+                    not is_generated_movie(filename) and
+                    os.path.isfile(os.path.join(current, filename))):
+                return True
+    return False
+
+
+def validate_metadata_root(folder):
+    """A single-folder metadata run must point to a folder with source media."""
+    if not os.path.isdir(folder) or not _contains_source_media(folder):
+        raise ValueError(f"No source photos/videos in selected folder: {folder}")
+
+
 def get_subfolders(root):
     """
     Return sorted list of subfolder paths under root.
     Year folders sorted by year first, then non-year folders alphabetically.
     Excludes 'exclude' and '_temp_frames' folders.
     """
-    EXCLUDE_NAMES = {"exclude", "_temp_frames", "YouTubeVideos"}
+    EXCLUDE_NAMES = {"exclude", "_temp_frames", "youtubevideos", ".cot", ".dtrash",
+                     ".git", "__pycache__", "output", "outputs", "temp"}
     try:
         items = os.listdir(root)
     except OSError:
@@ -242,6 +290,8 @@ def get_subfolders(root):
         f for f in items
         if os.path.isdir(os.path.join(root, f))
         and f.lower() not in EXCLUDE_NAMES
+        and not f.startswith(".")
+        and _contains_source_media(os.path.join(root, f))
     ]
 
     year_folders = sorted(
@@ -256,56 +306,66 @@ def get_subfolders(root):
 # VIDEO / THUMBNAIL FILE DETECTION
 # ------------------------------------------------------------
 
-def get_video_paths(folder_name):
-    """
-    Derive silent and music MP4 paths from folder name.
-    Returns (silent_path_or_blank, music_path_or_blank, missing_warning).
-    Flags in warning if expected files are missing.
-    """
-    silent_name = folder_name + ".mp4"
-    music_name  = folder_name + "_music.mp4"
-    silent_path = os.path.join(OUTPUT_DIR(), silent_name)
-    music_path  = os.path.join(OUTPUT_DIR(), music_name)
+def get_video_paths(folder_name, folder_path=None):
+    """Use an exact handoff, a validated source report, or media local to that trip."""
+    from pathlib import Path
 
-    silent_exists = os.path.isfile(silent_path)
-    music_exists  = os.path.isfile(music_path)
+    warning = (f"  WARNING: No unambiguous MP4 for '{folder_name}'. "
+               "Metadata is saved without a movie link. Choose the exact MP4 in Local Metadata.")
+    if not folder_path or not os.path.isdir(folder_path):
+        return "", "", [warning]
+    source = Path(folder_path).resolve()
+    key = normal_path(source)
 
-    warnings = []
-    if not silent_exists and not music_exists:
-        warnings.append(f"  WARNING: No MP4 found for '{folder_name}' — metadata saved, video_file blank.")
+    def available(path):
+        return path.is_file() and path.suffix.casefold() == ".mp4"
 
-    return (
-        silent_path if silent_exists else "",
-        music_path  if music_exists  else "",
-        warnings
-    )
+    handed_movie = Path(os.environ.get("COT_MOVIE_PATH", ""))
+    if normal_path(os.environ.get("COT_PROJECT_PATH")) == key and available(handed_movie):
+        return str(handed_movie.resolve()), "", []
+
+    records = source / ".cot" / "show_runs"
+    reports = set(records.glob("*.json")) if records.is_dir() else set()
+    reports.add(source / ".cot" / "show_last_run.json")
+    movies = set()
+    for report in reports:
+        try:
+            payload = json.loads(report.read_text(encoding="utf-8"))
+            target = Path(payload.get("output", {}).get("path") or "")
+            if (payload.get("status") == "success" and normal_path(payload.get("source")) == key
+                    and available(target)):
+                movies.add(target.resolve())
+        except (TypeError, ValueError, AttributeError, OSError):
+            continue
+    if len(movies) == 1:
+        return str(movies.pop()), "", []
+    if movies:
+        return "", "", [warning]
+
+    silent = source / (folder_name + ".mp4")
+    music = source / (folder_name + "_music.mp4")
+    if available(silent) or available(music):
+        return (str(silent) if available(silent) else "",
+                str(music) if available(music) else "", [])
+    exact_prefix = (folder_name + "_mixed").casefold()
+    candidates = [entry for entry in source.iterdir() if available(entry) and
+                  (entry.stem.casefold() == exact_prefix or
+                   (entry.stem.casefold().startswith(exact_prefix + "_")
+                    and entry.stem[len(exact_prefix) + 1:].isdigit()))]
+    return (str(candidates[0]), "", []) if len(candidates) == 1 else ("", "", [warning])
 
 
 def get_thumbnail_path(folder_path):
-    """
-    Find thumbnail for this folder.
-    Priority: thumbnail.jpg > final.jpg > blank
-    Returns full path or empty string.
-    """
-    def _find_first(name: str) -> str:
-        try:
-            for root_dir, dirnames, filenames in os.walk(folder_path):
-                dirnames[:] = [d for d in dirnames if d.lower() != "exclude" and not d.startswith(".")]
-                for f in filenames:
-                    if f.lower() == name:
-                        p = os.path.join(root_dir, f)
-                        return p if os.path.isfile(p) else ""
-        except Exception:
-            return ""
-        return ""
+    """Prefer a reserved thumbnail.* image; fall back to the single final.*.
 
-    p = _find_first("thumbnail.jpg")
-    if p:
-        return p
-    p = _find_first("final.jpg")
-    if p:
-        return p
-    return ""
+    Output source thumbnails are never part of the rendered movie by default.
+    Non-JPEG/PNG stills are converted only when transmitted to YouTube.
+    """
+    from cot_core.special_media import thumbnail_image, final_image
+    from cot_core.media_selections import read_exclusions
+    exclusions = read_exclusions(folder_path)
+    preferred = thumbnail_image(folder_path, exclusions=exclusions)
+    return preferred or final_image(folder_path, exclusions=exclusions)
 
 
 def get_privacy(folder_name, has_metadata):
@@ -365,7 +425,7 @@ def input_with_prefill(prompt, prefill=""):
     Requires pyreadline3 on Windows.
     Falls back gracefully if pyreadline3 is not available.
     """
-    if HAS_READLINE:
+    if _init_terminal_readline():
         def hook():
             readline.insert_text(prefill)
             readline.redisplay()
@@ -428,7 +488,7 @@ def browse_folders(root):
 
     for path in subfolders:
         name = os.path.basename(path)
-        tag  = "  [done]" if name in existing else ""
+        tag  = "  [done]" if normal_path(path) in existing else ""
         listbox.insert(tk.END, f"{name}{tag}")
 
     btn_frame = tk.Frame(win)
@@ -547,7 +607,12 @@ def call_llm(prompt, max_tokens):
         "temperature": 0.9,
         "max_tokens": max_tokens,
     }
-    data = post_chat(LOCAL_LLM_BASE_URL(), payload, timeout=180)
+    started = time.monotonic()
+    print(f"  Local LLM request started (model: {MODEL_NAME() or 'auto'}, token limit: {max_tokens})...", flush=True)
+    try:
+        data = post_chat(LOCAL_LLM_BASE_URL(), payload, timeout=90)
+    finally:
+        print(f"  Local LLM request elapsed: {time.monotonic() - started:.1f}s", flush=True)
 
     text = ""
     if "choices" in data and len(data["choices"]) > 0:
@@ -606,9 +671,8 @@ Examples of the technique:
   games between sherpas at midnight, the momos arriving with chili oil, and a smile
   of improbable dental perfection from the driver.
 
-The seeds provided by the user ARE the kittens — the basket of kittens napping
-outside the boulangerie while the Eiffel Tower stands ignored in the background.
-Build the writing around the seeds. Use landmarks as backdrop, not centrepiece.
+The seeds provided by the user describe real events and encounters.
+Use only those supplied events, without inventing additional ones.
 
 === NO PASSIVE VOICE ===
 Every sentence needs a subject doing something. The Cats acts — never is acted upon.
@@ -808,7 +872,7 @@ These are real observations from the Cats — specific things seen, done, eaten,
 noticed, or conspicuously NOT found. They take priority over general assumptions.
 The landmarks are the backdrop. The seeds are the real story.
 Build the title and description around these. Do not invent things that contradict them.
-Fill gaps with your location knowledge and Twain voice.
+Use only documented encounters and activities. A brief, reliable destination fact is optional.
 
 Seeds: {seed_notes}
 """
@@ -842,8 +906,9 @@ Location: {location}
 
 Write a title and description for a video about this location.
 Seeds above are anchors — the real story. Landmarks are backdrop.
-Use your knowledge of {location} to fill gaps.
-No passive voice. Strong verbs. Twain voice throughout.
+Write a welcoming, curiosity-building title that names the destination and invites viewers along with the Cats.
+Write a concise third-person description of the real trip. Use seed notes for specific encounters; never invent them.
+Favor lively, earthy language and occasional dry humor over forced jokes or promotional copy.
 
 Return output in this EXACT format, nothing else:
 
@@ -872,7 +937,7 @@ Real title examples:
 - "Galapagos! Come with the Cats of Travels to meet undisturbed birds and beasts!"
 - "Where are the Cats Today? With Bicycles and Steamed Buns in Beijing!"
 
-Rules: one line, max 100 characters, no passive voice, no banned phrases,
+Rules: one line, max 100 characters, inviting and curiosity-building, destination named, no invented events,
 consistent with the description below.
 
 Location: {location}
@@ -905,8 +970,8 @@ queens. The food and shopping markets enticed the Cats with smells and sights, a
 Cats feasted on chicken heart skewers. And the dumplings? Fresh, steaming, lovely,
 better with chili oil, and Cats-blessed for sure."
 
-Rules: 3-6 sentences, no passive voice, strong verbs, seeds are anchors,
-food gets opinions not descriptions, fresh closer, no hashtags, no emojis,
+Rules: 3-6 sentences, third person, specific and lively, seeds are real observations,
+no invented encounters, no hashtags, no emojis,
 consistent with the title below.
 
 Location: {location}
@@ -930,9 +995,9 @@ Generate a comma-separated list of YouTube tags for the video below.
 
 Rules:
 - 10 to 15 tags total
-- Mix broad tags (travel, vlog) with specific ones (named landmarks, dishes, region)
-- Include country, city, and region where relevant
-- Include activity types if applicable (hiking, food tour, wildlife safari, etc.)
+- Mix broad tags (travel, vlog) with specific ones supported by the title and description
+- Include country, city, and region only when known
+- Include activity types only if confirmed in the provided text
 - No hashtags, no quotes, no numbering
 - Output ONLY the comma-separated tags — no explanation, no preamble
 
@@ -1007,7 +1072,7 @@ def parse_tags(text):
         if fixed.lower() not in existing_lower:
             raw_tags.append(fixed)
 
-    return " ".join(raw_tags)
+    return ", ".join(raw_tags)
 
 
 def _template_metadata(location: str, folder_name: str):
@@ -1045,7 +1110,6 @@ def generate_title_desc(location, folder_name, seed_notes=""):
     text = call_llm(build_title_desc_prompt(location, folder_name, seed_notes), MAX_TOKENS_TITLE_DESC)
     if is_garbled(text):
         print("  WARNING: Output looks garbled — retrying once...")
-        import time as _t; _t.sleep(1.5)
         text = call_llm(build_title_desc_prompt(location, folder_name, seed_notes), MAX_TOKENS_TITLE_DESC)
         if is_garbled(text):
             print("  WARNING: Second attempt also looks garbled.")
@@ -1056,9 +1120,35 @@ def generate_title_desc(location, folder_name, seed_notes=""):
 def generate_tags(location, title, description):
     """Call LLM to generate tags (separate call, after a short delay)."""
     print("  Generating tags...")
-    time.sleep(CALL_DELAY_SECONDS)
     text = call_llm(build_tags_prompt(location, title, description), MAX_TOKENS_TAGS)
     return parse_tags(text)
+
+
+def generate_batch_metadata(location, folder_name, seed_notes=""):
+    """Generate title, description, and tags in one model request for batch speed.
+
+    A second request is only needed when a model fails to supply valid tags.
+    Do not fabricate activities, sightings or landmarks absent from seed notes.
+    """
+    print("  Generating title, description and tags in one request...", flush=True)
+    prompt = build_title_desc_prompt(location, folder_name, seed_notes)
+    prompt = prompt.replace(
+        "DESCRIPTION:\n<your description>",
+        "DESCRIPTION:\n<your description>\n\nTAGS:\n<10 to 15 comma-separated location and travel tags, no invented activities>",
+    )
+    reply = call_llm(prompt, MAX_TOKENS_TITLE_DESC + MAX_TOKENS_TAGS)
+    import re
+    m = re.search(r"(?im)^\s*TAGS\s*:\s*", reply)
+    if m:
+        tag_text = reply[m.end():].strip()
+        main = reply[:m.start()].strip()
+        title, description = parse_title_desc(main)
+        if title.strip() and description.strip() and tag_text:
+            return title, description, parse_tags(tag_text)
+    print("  Model did not return complete combined metadata; retrying standard prompts.", flush=True)
+    title, description = generate_title_desc(location, folder_name, seed_notes)
+    tags = generate_tags(location, title, description)
+    return title, description, tags
 
 
 # ------------------------------------------------------------
@@ -1107,19 +1197,13 @@ def save_seeds(folder_name, notes):
 
 
 def load_existing_folders():
-    """
-    Read the CSV and return a set of folder_names already present.
-    Used to skip duplicates before generating anything.
-    """
-    if not os.path.isfile(CSV_PATH()):
+    """Return canonical paths of trips already linked by an exact saved draft."""
+    path = CSV_PATH()
+    if not path or not os.path.isfile(path):
         return set()
-    existing = set()
-    with open(CSV_PATH(), "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            if "folder_name" in row and row["folder_name"]:
-                existing.add(row["folder_name"].strip())
-    return existing
+    with open(path, "r", encoding="utf-8-sig", newline="") as stream:
+        return {normal_path(row["source_folder"]) for row in csv.DictReader(stream)
+                if row.get("source_folder")}
 
 
 def backup_csv():
@@ -1137,7 +1221,7 @@ def backup_csv():
             pass  # backup failure should never block the write
 
 
-def refresh_thumbnails(root: str, offer_next_step: bool = True):
+def refresh_thumbnails(root: str, offer_next_step: bool = True, cancel_event=None):
     """Refresh the CSV 'thumbnail' column by rescanning folders.
 
     For each row in the existing CSV, compute thumbnail path from the folder on disk:
@@ -1153,12 +1237,12 @@ def refresh_thumbnails(root: str, offer_next_step: bool = True):
     if not root or not os.path.isdir(root):
         raise FileNotFoundError(f"Root folder not found: {root}")
 
-    backup_csv()
+    from cot_gui.draft_review import _read_csv
+    from cot_core.file_lock import file_lock
+    from cot_core.upload_identity import _atomic_csv
 
-    with open(csv_path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        fieldnames = reader.fieldnames or []
-        rows = list(reader)
+    fieldnames, rows = _read_csv(csv_path)
+    original = (fieldnames[:], [row.copy() for row in rows])
 
     if not rows:
         print("\n  CSV is empty — nothing to refresh.")
@@ -1172,12 +1256,15 @@ def refresh_thumbnails(root: str, offer_next_step: bool = True):
     missing = 0
 
     for row in rows:
+        if cancel_event is not None and cancel_event.is_set():
+            print("Thumbnail refresh stopped; no partial CSV update saved.")
+            return
         folder_name = (row.get("folder_name") or "").strip()
         if not folder_name:
             continue
 
-        folder_path = os.path.join(root, folder_name)
-        if not os.path.isdir(folder_path):
+        folder_path = row.get("source_folder")
+        if not folder_path or not os.path.isdir(folder_path):
             missing += 1
             continue
 
@@ -1187,11 +1274,17 @@ def refresh_thumbnails(root: str, offer_next_step: bool = True):
             row["thumbnail"] = new_thumb
             updated += 1
 
-    with open(csv_path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
+    if cancel_event is not None and cancel_event.is_set():
+        print("Thumbnail refresh stopped; no partial CSV update saved.")
+        return
+    with file_lock(normal_path(csv_path) + ".lock"):
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if _read_csv(csv_path, already_locked=True) != original:
+            raise RuntimeError("Metadata changed during thumbnail refresh. Refresh again before saving.")
+        if updated:
+            backup_csv()
+            _atomic_csv(csv_path, fieldnames, rows)
 
     print(f"\n  Thumbnail refresh complete. {updated} updated.")
     if missing:
@@ -1202,44 +1295,38 @@ def refresh_thumbnails(root: str, offer_next_step: bool = True):
 
 
 def append_to_csv(folder_name, folder_path, location, title, description, tags):
-    """
-    Append a single row to the CSV.
-    Creates the file with headers if it doesn't exist yet.
-    Auto-backs up CSV before writing.
-    Derives video paths, thumbnail, and privacy automatically.
-    """
-    backup_csv()
-    os.makedirs(os.path.dirname(CSV_PATH()), exist_ok=True)
-    file_exists = os.path.isfile(CSV_PATH())
+    """Save a generated draft atomically against its exact source."""
+    from uuid import uuid4
 
-    silent_path, music_path, warnings = get_video_paths(folder_name)
-    thumbnail   = get_thumbnail_path(folder_path)
-    privacy     = get_privacy(folder_name, has_metadata=True)
+    from cot_core.file_lock import file_lock
+    from cot_core.metadata_validation import validate_metadata_fields
+    from cot_core.upload_identity import _atomic_csv
+    from cot_gui.draft_review import _read_csv
 
-    # Print any warnings about missing MP4s
-    for w in warnings:
-        print(w)
-
-    with open(CSV_PATH(), "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow({
-            "video_file_silent": silent_path,
-            "video_file_music":  music_path,
-            "title":             title,
-            "description":       description,
-            "tags":              tags,
-            "category":          YT_CATEGORY(),
-            "privacy":           privacy,
-            "made_for_kids":     YT_KIDS(),
-            "license":           YT_LICENSE(),
-            "thumbnail":         thumbnail,
-            "location":          location,
-            "comments":          YT_COMMENTS(),
-            "publish_time":      YT_PUBLISH(),
-            "folder_name":       folder_name,
-        })
+    title, description, tags = validate_metadata_fields(title, description, tags)
+    csv_path = CSV_PATH()
+    if not csv_path:
+        raise ValueError("Choose the metadata CSV path in Settings.")
+    silent, music, warnings = get_video_paths(folder_name, folder_path)
+    for warning in warnings:
+        print(warning)
+    row = {
+        "video_file_silent": silent, "video_file_music": music,
+        "title": title, "description": description, "tags": tags, "category": YT_CATEGORY(),
+        "privacy": get_privacy(folder_name, has_metadata=True), "made_for_kids": YT_KIDS(),
+        "license": YT_LICENSE(), "thumbnail": get_thumbnail_path(folder_path), "location": location,
+        "comments": YT_COMMENTS(), "publish_time": YT_PUBLISH(), "folder_name": folder_name,
+        "source_folder": os.path.abspath(folder_path), "movie_id": uuid4().hex,
+    }
+    csv_path = os.path.abspath(csv_path)
+    with file_lock(normal_path(csv_path) + ".lock"):
+        fields, rows = (_read_csv(csv_path, already_locked=True)
+                        if os.path.isfile(csv_path) else (list(CSV_FIELDS), []))
+        if any(normal_path(existing.get("source_folder")) == normal_path(folder_path) for existing in rows):
+            raise ValueError(f"Metadata for this exact source already exists: {folder_path}")
+        fields.extend(name for name in CSV_FIELDS if name not in fields)
+        backup_csv()
+        _atomic_csv(csv_path, fields, [*rows, row])
 
 
 # ------------------------------------------------------------
@@ -1270,7 +1357,7 @@ def generate_metadata_for_folder(folder_path, batch_mode=False):
 
     # ── Duplicate check ───────────────────────────────────────
     existing = load_existing_folders()
-    if folder_name in existing:
+    if normal_path(folder_path) in existing:
         print(f"  [SKIP] Already in CSV.")
         return None, None, None
 
@@ -1287,9 +1374,7 @@ def generate_metadata_for_folder(folder_path, batch_mode=False):
     # ── Batch mode — generate and auto-accept ─────────────────
     if batch_mode:
         if LLM_AVAILABLE():
-            title, description = generate_title_desc(location, folder_name)
-            time.sleep(CALL_DELAY_SECONDS)
-            tags = generate_tags(location, title, description)
+            title, description, tags = generate_batch_metadata(location, folder_name, load_seeds(folder_name))
             append_to_csv(folder_name, folder_path, location, title, description, tags)
             print(f"  [AUTO] Saved: {title}")
             return title, description, tags
@@ -1304,7 +1389,6 @@ def generate_metadata_for_folder(folder_path, batch_mode=False):
 
     if LLM_AVAILABLE():
         title, description = generate_title_desc(location, folder_name, seed_notes)
-        time.sleep(CALL_DELAY_SECONDS)
         tags = generate_tags(location, title, description)
     else:
         title, description, tags = "", "", ""
@@ -1372,7 +1456,6 @@ def generate_metadata_for_folder(folder_path, batch_mode=False):
             seed_notes = get_seed_notes()
             print("  Regenerating with new seeds...")
             title, description = generate_title_desc(location, folder_name, seed_notes)
-            time.sleep(CALL_DELAY_SECONDS)
             tags = generate_tags(location, title, description)
 
         elif action == "x":
@@ -1406,7 +1489,7 @@ def mode_one_by_one(root):
 
     for folder_path in subfolders:
         folder_name = os.path.basename(folder_path)
-        dup_flag    = "  [already in CSV]" if folder_name in existing else ""
+        dup_flag    = "  [already in CSV]" if normal_path(folder_path) in existing else ""
         print(f"\n  Folder: {folder_name}{dup_flag}")
 
         choice = input("  [G] Generate   [X] Skip   [Q] Quit: ").strip().lower()
@@ -1446,7 +1529,14 @@ def mode_selective(root):
     _offer_next_step()
 
 
-def mode_batch(root, offer_next_step: bool = True):
+def mode_single_auto(root):
+    """Only generate metadata for the source folder transferred by Create Movie."""
+    validate_metadata_root(root)
+    print(f"Single source folder: {root}")
+    return generate_metadata_for_folder(root, batch_mode=True)
+
+
+def mode_batch(root, offer_next_step: bool = True, cancel_event=None):
     """
     Mode C: Batch — all folders, no seeds, auto-accept, no prompts.
     Skips folders already in CSV.
@@ -1458,9 +1548,9 @@ def mode_batch(root, offer_next_step: bool = True):
         return
 
     existing = load_existing_folders()
-    pending  = [f for f in subfolders if os.path.basename(f) not in existing]
+    pending  = [f for f in subfolders if normal_path(f) not in existing]
 
-    print(f"\n  {len(subfolders)} folders total, {len(pending)} need metadata.\n")
+    print(f"\n  {len(subfolders)} source folders with media, {len(pending)} need metadata.\n")
 
     if not pending:
         print("  Nothing to do — all folders already in CSV.")
@@ -1470,7 +1560,15 @@ def mode_batch(root, offer_next_step: bool = True):
     skipped = 0
 
     for folder_path in pending:
-        result = generate_metadata_for_folder(folder_path, batch_mode=True)
+        if cancel_event is not None and cancel_event.is_set():
+            print("Batch stopped at user request; completed folder metadata was preserved.")
+            break
+        try:
+            result = generate_metadata_for_folder(folder_path, batch_mode=True)
+        except (ValueError, RuntimeError, ConnectionError, OSError) as exc:
+            print(f"  [SKIP] Invalid or unavailable metadata for {os.path.basename(folder_path)}: {exc}")
+            skipped += 1
+            continue
         if result[0] is not None:
             done += 1
         else:
@@ -2197,7 +2295,6 @@ def _bulk_prepend_description_heading(youtube, yt_upload, videos, *, dry_run=Fal
 
 def _get_channel_id(youtube):
     """Get authenticated user's channel ID."""
-    from googleapiclient.errors import HttpError
     from requests.exceptions import Timeout
     try:
         response = youtube.channels().list(part="id", mine=True).execute()
@@ -2222,7 +2319,6 @@ def _fetch_all_channel_videos(youtube, channel_id):
       3. Batch fetch videos().list(part=snippet,status) for full details
       4. Sort: private first, then unlisted, then public
     """
-    from googleapiclient.errors import HttpError
 
     # Step 1 — get uploads playlist ID
     try:
@@ -2435,6 +2531,14 @@ def _edit_live_video(youtube, video, yt_upload, dry_run=False, live_mod=None):
                     else:
                         confirmed = yt_upload.get_live_video_metadata(youtube, youtube_id)
                     if confirmed:
+                        expected_tags = [x.strip() for x in tags.split(',') if x.strip()] if isinstance(tags, str) else list(tags)
+                        actual_tags = confirmed.get('tags', [])
+                        if isinstance(actual_tags, str):
+                            actual_tags = [x.strip() for x in actual_tags.split(',') if x.strip()]
+                        verified = (confirmed.get('title') == title and
+                                    confirmed.get('description') == description and
+                                    list(actual_tags) == expected_tags)
+                        print(f"  {'✓' if verified else 'WARNING'} Metadata (title, description, tags): {'verified' if verified else 'differs from requested edits'}")
                         print(f"  ✓ Title    : {confirmed.get('title','')[:60]}")
                         print(f"  ✓ Privacy  : {confirmed.get('privacy','')}")
                         print(f"  ✓ Kids     : {'yes' if confirmed.get('made_for_kids') else 'no'}")
@@ -2488,10 +2592,50 @@ def _edit_live_video(youtube, video, yt_upload, dry_run=False, live_mod=None):
             tags = generate_tags(location, title, description)
 
         elif action == "e":
-            print("\n  Edit mode — use arrow keys. Press Enter to keep as-is.\n")
-            title       = input_with_prefill("  Title       : ", title)
-            description = input_with_prefill("  Description : ", description)
-            tags        = input_with_prefill("  Tags        : ", tags)
+            # Use a real multiline editor: terminal readline cannot reliably edit
+            # multiline descriptions or preserve prefilled text on Windows.
+            try:
+                from cot_core.metadata_editor import edit_live_metadata
+                def rewrite_live_metadata(current_title, current_description, current_tags):
+                    if not LLM_AVAILABLE() or not llm_alive():
+                        raise RuntimeError('Local LLM is not available; start your configured model first.')
+                    prompt = (
+                        "Rewrite YouTube metadata using ONLY the facts in the existing metadata below. "
+                        "Do not invent places, events, observations, or claims. Avoid hype, filler, "
+                        "and repetition. Use concise, dry, observant travel prose with a Mark Twain-like wit. "
+                        "Keep names and factual details accurate. Return ONLY a JSON object with "
+                        "string fields title, description, tags (tags comma-separated). "
+                        "Title at most 100 characters, description at most 5000 characters.\n"
+                        f"CURRENT TITLE: {current_title}\n"
+                        f"CURRENT DESCRIPTION: {current_description}\n"
+                        f"CURRENT TAGS: {current_tags}"
+                    )
+                    raw = call_llm(prompt, MAX_TOKENS_TITLE_DESC + MAX_TOKENS_TAGS)
+                    import re as _re
+                    match = _re.search(r'\{.*\}', raw, _re.S)
+                    if not match:
+                        raise ValueError('LLM did not return the required JSON; original edits preserved.')
+                    parsed = json.loads(match.group(0))
+                    proposed = tuple(parsed.get(k) for k in ('title', 'description', 'tags'))
+                    if not all(isinstance(v, str) for v in proposed):
+                        raise ValueError('LLM response missing metadata fields; original edits preserved.')
+                    if not proposed[0].strip() or len(proposed[0]) > 100 or len(proposed[1]) > 5000:
+                        raise ValueError('LLM response exceeds YouTube limits; original edits preserved.')
+                    return proposed
+
+                edited = edit_live_metadata(title, description, tags, ai_rewrite=rewrite_live_metadata)
+            except Exception as exc:
+                print(f"  Could not open graphical editor: {exc}")
+                print("  Falling back to terminal editing.")
+                title = input_with_prefill("  Title       : ", title)
+                description = input_with_prefill("  Description : ", description)
+                tags = input_with_prefill("  Tags        : ", tags)
+            else:
+                if edited is not None:
+                    title, description, tags = edited
+                    print("  Edits loaded. Choose A to save to YouTube, or X to cancel.")
+                else:
+                    print("  Editor cancelled; no edits applied.")
 
         elif action == "s":
             print("\n  Edit seed notes — blank line to finish.\n")
@@ -2650,4 +2794,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if _cfg is not None and not os.path.isfile(_cfg.CONFIG_PATH):
+        _cfg.load(gui_mode=False)
     main()

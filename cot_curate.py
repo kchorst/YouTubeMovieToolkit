@@ -23,6 +23,7 @@ except Exception:  # pragma: no cover
 
 try:
     from PIL import Image
+    from cot_core.image_support import IMAGE_EXTENSIONS, open_image, ensure_decoder
 except Exception as e:  # pragma: no cover
     raise RuntimeError("Pillow is required. Install dependencies with: pip install -r requirements.txt") from e
 
@@ -39,7 +40,7 @@ except Exception:
     imagehash = None
 
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+IMAGE_EXTS = IMAGE_EXTENSIONS
 
 _SKIP_DUPES = False
 _SKIP_FACES = False
@@ -146,21 +147,23 @@ def _ensure_dir(p: str) -> None:
 
 
 def _move_file(src: str, dest_dir: str) -> str:
-    _ensure_dir(dest_dir)
-    base = os.path.basename(src)
-    name, ext = os.path.splitext(base)
-    dest = os.path.join(dest_dir, base)
-    i = 1
-    while os.path.exists(dest):
-        dest = os.path.join(dest_dir, f"{name}_{i}{ext}")
-        i += 1
-    shutil.move(src, dest)
-    return dest
+    """Compatibility helper: record exclusion without moving originals."""
+    from cot_core.media_selections import exclude_one
+    if not _ACTIVE_PROJECT_ROOT:
+        raise RuntimeError("Missing source folder for exclusion")
+    exclude_one(_ACTIVE_PROJECT_ROOT, src)
+    return src
+
+
+_ACTIVE_PROJECT_ROOT = None
 
 
 def _load_image_rgb(path: str, *, error_out: Optional[Dict[str, str]] = None) -> Optional[np.ndarray]:
+    # A missing HEIF plugin is an installation error, not a damaged image.
+    # Never mark all HEIF photos as broken/excluded because of setup.
+    ensure_decoder(path)
     try:
-        with Image.open(path) as im:
+        with open_image(path) as im:
             im = im.convert("RGB")
             if _ANALYSIS_MAX_SIZE and _ANALYSIS_MAX_SIZE > 0:
                 w, h = im.size
@@ -283,7 +286,7 @@ def _phash(path: str) -> Optional["imagehash.ImageHash"]:
     if imagehash is None:
         return None
     try:
-        with Image.open(path) as im:
+        with open_image(path) as im:
             im = im.convert("RGB")
             return imagehash.phash(im)
     except Exception:
@@ -519,6 +522,8 @@ def _prompt_thresholds(th: CurateThresholds) -> CurateThresholds:
 
 
 def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_moves: bool = False) -> None:
+    global _ACTIVE_PROJECT_ROOT
+    _ACTIVE_PROJECT_ROOT = os.path.abspath(project_root)
     print("\n  Media Curate — Backlog Crusher (Phase 1)")
     print(f"  Project: {project_root}")
 
@@ -722,7 +727,7 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
     _print_samples("Major faces", faces_to_move)
     if not faces_to_move and faces_detected_any:
         _print_samples("Faces detected (not major)", faces_detected_any)
-    _print_samples("Broken/unreadable (moved to LowQuality)", broken_to_move)
+    _print_samples("Broken/unreadable (suggested exclusion)", broken_to_move)
     lowq_quality_only = [p for p in lowq_to_move if p not in broken_set]
     _print_samples("Low quality", lowq_quality_only)
     _print_samples("Duplicates", dupes_to_move)
@@ -784,7 +789,7 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
         total += dup_move_ct
 
         pct = (100.0 * total / max(1, len(faces_detected_any) + len(lowq_to_move) + (len(dupes_to_move) or 0)))
-        print("\n  ANALYSIS complete — no files were moved.")
+        print("\n  ANALYSIS complete — originals were not modified.")
         print(f"  Keep mode: {keep_mode}")
         print(f"  Face candidates: {len(faces_to_move)}")
         print(
@@ -795,11 +800,11 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
         print("\n  Next steps:")
         print("  - If this is excluding too much, re-run with keep_more.")
         print("  - If this is not excluding enough, re-run with keep_less.")
-        print("  - When the report looks right, re-run with --apply to move files into Exclude/.")
+        print("  - When the report looks right, re-run with --apply to exclude files from the movie.")
         return
 
     if _BATCH and apply_moves:
-        # Batch apply: move everything suggested with no prompts.
+        # Batch apply: record non-destructive exclusions with no prompts.
         state.setdefault("moves", {})
         state["moves"].setdefault("faces", [])
         state["moves"].setdefault("low_quality", [])
@@ -836,8 +841,8 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
                 dest = _move_file(src, dest_dir)
                 rec = {
                     "src": _safe_relpath(src, project_root),
-                    "dest": _safe_relpath(dest, project_root),
-                    "moved_at": _now_iso(),
+                    "excluded_from_movie": True,
+                    "excluded_at": _now_iso(),
                 }
                 if key == "low_quality":
                     if src in broken_set:
@@ -863,26 +868,26 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
         state["updated_at"] = _now_iso()
         _save_project_state(project_root, state)
         if _DRY_RUN:
-            print("\n  DRY RUN complete — no files were moved.")
-            print("  Planned moves recorded in .cot/curation.json under planned_moves")
+            print("\n  DRY RUN complete — originals were not modified.")
+            print("  Candidate exclusions saved in .cot/curation.json under planned_moves")
         elif moved_any:
-            print("\n  Done. Moves recorded in .cot/curation.json")
+            print("\n  Done. Exclusion selections saved in .cot/show_exclude.json")
         else:
-            print("\n  No moves performed.")
+            print("\n  No exclusions selected.")
         return
 
     def _confirm_move(label: str, n: int, *, folder_rel: Optional[str] = None) -> bool:
         if n <= 0:
             return False
         prefix = f"\n  [{folder_rel}] " if folder_rel else "\n  "
-        resp = input(f"{prefix}Move {n} files to Exclude/{label}? (y/N): ").strip().lower()
+        resp = input(f"{prefix}Exclude {n} {label} files from the movie (leave originals untouched)? (y/N): ").strip().lower()
         return resp == "y"
 
     def _review_and_filter_face_moves(items: List[str]) -> List[str]:
         if not items:
             return items
 
-        resp = input("\n  Review face list before moving? (Y/n): ").strip().lower()
+        resp = input("\n  Review face list before excluding? (Y/n): ").strip().lower()
         if resp == "n":
             return items
 
@@ -958,7 +963,7 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
                     if not (1 <= n <= len(shown)):
                         continue
                     remove.add(shown[n - 1])
-                print(f"  Marked {len(remove)} to KEEP (will not be moved).")
+                print(f"  Marked {len(remove)} to KEEP (not excluded).")
                 continue
 
             # Default action: treat input as number/range list and OPEN.
@@ -987,7 +992,7 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
         if not clusters:
             return []
 
-        resp = input(f"\n  Review {len(clusters)} duplicate clusters before moving? (Y/n): ").strip().lower()
+        resp = input(f"\n  Review {len(clusters)} duplicate clusters before excluding? (Y/n): ").strip().lower()
         if resp == "n":
             # Default: keep the first item, move the rest
             out: List[str] = []
@@ -1131,8 +1136,8 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
                     dest = _move_file(src, dest_dir)
                     state["moves"]["faces"].append({
                         "src": _safe_relpath(src, project_root),
-                        "dest": _safe_relpath(dest, project_root),
-                        "moved_at": _now_iso(),
+                        "excluded_from_movie": True,
+                        "excluded_at": _now_iso(),
                     })
                 moved_any = moved_any or (len(faces_local) > 0 and not _DRY_RUN)
 
@@ -1162,8 +1167,8 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
                     dest = _move_file(src, dest_dir)
                     rec = {
                         "src": _safe_relpath(src, project_root),
-                        "dest": _safe_relpath(dest, project_root),
-                        "moved_at": _now_iso(),
+                        "excluded_from_movie": True,
+                        "excluded_at": _now_iso(),
                     }
                     if src in broken_set:
                         rec["reason"] = "broken"
@@ -1195,8 +1200,8 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
                     dest = _move_file(src, dest_dir)
                     state["moves"]["duplicates"].append({
                         "src": _safe_relpath(src, project_root),
-                        "dest": _safe_relpath(dest, project_root),
-                        "moved_at": _now_iso(),
+                        "excluded_from_movie": True,
+                        "excluded_at": _now_iso(),
                     })
                 moved_any = moved_any or (len(dupes_local) > 0 and not _DRY_RUN)
 
@@ -1223,8 +1228,8 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
                 dest = _move_file(src, dest_dir)
                 state["moves"]["faces"].append({
                     "src": _safe_relpath(src, project_root),
-                    "dest": _safe_relpath(dest, project_root),
-                    "moved_at": _now_iso(),
+                    "excluded_from_movie": True,
+                    "excluded_at": _now_iso(),
                 })
             moved_any = moved_any or (len(faces_to_move) > 0 and not _DRY_RUN)
 
@@ -1252,8 +1257,8 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
                 dest = _move_file(src, dest_dir)
                 rec = {
                     "src": _safe_relpath(src, project_root),
-                    "dest": _safe_relpath(dest, project_root),
-                    "moved_at": _now_iso(),
+                    "excluded_from_movie": True,
+                    "excluded_at": _now_iso(),
                 }
                 if src in broken_set:
                     rec["reason"] = "broken"
@@ -1281,8 +1286,8 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
                 dest = _move_file(src, dest_dir)
                 state["moves"]["duplicates"].append({
                     "src": _safe_relpath(src, project_root),
-                    "dest": _safe_relpath(dest, project_root),
-                    "moved_at": _now_iso(),
+                    "excluded_from_movie": True,
+                    "excluded_at": _now_iso(),
                 })
             moved_any = moved_any or (len(dupes_to_move) > 0 and not _DRY_RUN)
     else:
@@ -1293,21 +1298,21 @@ def curate_project(project_root: str, *, keep_mode: str = "balanced", apply_move
     if _DRY_RUN:
         state["updated_at"] = _now_iso()
         _save_project_state(project_root, state)
-        print("\n  DRY RUN complete — no files were moved.")
-        print("  Planned moves recorded in .cot/curation.json under planned_moves")
+        print("\n  DRY RUN complete — originals were not modified.")
+        print("  Candidate exclusions saved in .cot/curation.json under planned_moves")
         return
 
     if moved_any:
         state["updated_at"] = _now_iso()
         _save_project_state(project_root, state)
-        print("\n  Done. Moves recorded in .cot/curation.json")
+        print("\n  Done. Exclusion selections saved in .cot/show_exclude.json")
     else:
-        print("\n  No moves performed.")
+        print("\n  No exclusions selected.")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Media Curate — scan a single project folder for face/duplicate/low-quality suggestions and optionally move them into Exclude/*.",
+        description="Media Review — analyze photos and save non-destructive movie exclusions.",
     )
     parser.add_argument(
         "--root",
@@ -1322,7 +1327,7 @@ def main() -> None:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Report and record planned moves, but do not move any files.",
+        help="Analyze and record suggested exclusions without changing originals.",
     )
     parser.add_argument(
         "--superbatch",
@@ -1337,7 +1342,7 @@ def main() -> None:
     parser.add_argument(
         "--apply",
         action="store_true",
-        help="In batch mode, actually move files. Without this flag, batch mode runs analysis only.",
+        help="In batch mode, save exclusion selections. Without this flag, analyze only.",
     )
     parser.add_argument(
         "--keep-mode",
@@ -1398,42 +1403,38 @@ def main() -> None:
 
     print("\n  Media Curate (Backlog Crusher)")
     if _DRY_RUN:
-        print("  *** DRY RUN ON — no files will be moved ***")
-    if _SUPERBATCH:
+        print("  *** DRY RUN ON — no exclusions will be applied ***")
+    if _SUPERBATCH and not _BATCH:
         print("  *** SUPERBATCH ON — confirm once per project ***")
 
     root = args.root or default_root
 
-    # If non-interactive, require explicit args to avoid EOFError.
-    is_tty = False
+    # Batch mode must never read stdin, even when launched in a console.
+    can_prompt = False
     try:
-        is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+        can_prompt = not _BATCH and sys.stdin.isatty()
     except Exception:
-        is_tty = False
+        pass
 
-    if is_tty and not args.root:
+    if not args.project and not can_prompt:
+        parser.error("--project is required in batch mode or without an interactive terminal.")
+
+    if not args.project and not args.root:
         root = _prompt_path("\n  Root pictures folder", root)
 
-    if not os.path.isdir(root):
+    if not os.path.isabs(args.project or "") and not os.path.isdir(root):
         print(f"\n  ERROR: Folder not found: {root}")
         raise SystemExit(1)
 
     if args.project:
-        project = args.project
-        if not (os.path.isabs(project) and os.path.isdir(project)):
-            project = os.path.join(root, project)
+        project = os.path.join(root, args.project) if not os.path.isabs(args.project) else args.project
         if not os.path.isdir(project):
             print(f"\n  ERROR: Project folder not found: {project}")
             raise SystemExit(1)
+        if not _BATCH and not can_prompt:
+            parser.error("Interactive review requires a terminal. Use --batch for unattended analysis.")
         curate_project(project, keep_mode=str(args.keep_mode), apply_moves=bool(args.apply))
         return
-
-    if not is_tty:
-        print("\n  ERROR: No TTY available for interactive prompts.")
-        print("  Re-run with --project and optionally --root.")
-        print("  Example:")
-        print("    python cot_curate.py --root C:\\Users\\You\\Pictures --project \"2025 Armenia\"")
-        raise SystemExit(2)
 
     while True:
         project = _choose_project(root)
@@ -1451,6 +1452,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         print("\n\n  Cancelled.")
         raise SystemExit(1)

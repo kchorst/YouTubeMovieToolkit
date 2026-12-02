@@ -36,9 +36,6 @@ import sys
 import time
 import math
 import subprocess
-import gc
-import atexit
-import shutil
 from datetime import datetime
 
 try:
@@ -48,8 +45,12 @@ except Exception:
     tk = None
     filedialog = None
 
-from cot_core.temp_utils import prune_old_subdirs
-from cot_core.process_utils import terminate_process
+from cot_core.image_support import IMAGE_EXTENSIONS, open_image, exif_capture_timestamp, ensure_decoder
+from cot_core.special_media import reserved_role, final_image
+from cot_core.logging_utils import app_state_dir
+from cot_core.media_selections import normalize_exclusion, read_exclusions
+from cot_core.movie_artifact import OutputTransaction, validate_movie
+from cot_core.process_utils import MediaProcess, ProcessStopped, PROBE_TIMEOUT, run_process
 
 try:
     from cot_core.runtime import is_interactive as _is_interactive
@@ -108,15 +109,14 @@ FFMPEG          = _cfg_get("FFMPEG", "ffmpeg") or "ffmpeg"
 DEFAULT_ROOT    = _cfg_get("PICTURES_DIR", os.path.join(os.path.expanduser("~"), "Pictures"))
 OUTPUT_DIR      = _cfg_get("OUTPUT_DIR", os.path.join(DEFAULT_ROOT, "YouTubeVideos"))
 AUDIO_DIR       = _cfg_get("AUDIO_DIR", os.path.join(os.path.expanduser("~"), "Music"))
-LOG_FILE        = os.path.join(OUTPUT_DIR, "log.txt")
+LOG_FILE        = str(app_state_dir() / "logs" / "make_show.log")
 LOG_MAX_BYTES   = 1 * 1024 * 1024
-TEMP_DIR        = os.path.join(OUTPUT_DIR, "_temp_frames")
 EXCLUDE_NAME    = "exclude"
 
 
 def refresh_runtime_config() -> None:
     """Reload user-configurable paths after Settings changes."""
-    global FFMPEG, DEFAULT_ROOT, OUTPUT_DIR, AUDIO_DIR, LOG_FILE, TEMP_DIR
+    global FFMPEG, DEFAULT_ROOT, OUTPUT_DIR, AUDIO_DIR
     try:
         if _cfg:
             _cfg.load(gui_mode=True)
@@ -126,8 +126,6 @@ def refresh_runtime_config() -> None:
     DEFAULT_ROOT = _cfg_get("PICTURES_DIR", DEFAULT_ROOT) or DEFAULT_ROOT
     OUTPUT_DIR = _cfg_get("OUTPUT_DIR", OUTPUT_DIR) or OUTPUT_DIR
     AUDIO_DIR = _cfg_get("AUDIO_DIR", AUDIO_DIR) or AUDIO_DIR
-    LOG_FILE = os.path.join(OUTPUT_DIR, "log.txt")
-    TEMP_DIR = os.path.join(OUTPUT_DIR, "_temp_frames")
 
 
 _NO_WINDOW_FLAGS = {}
@@ -192,52 +190,53 @@ BPM_PRESETS = [
 ]
 
 # ─── STARTUP ──────────────────────────────────────────────────────────────────
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
 def startup_cleanup():
-    if os.path.exists(TEMP_DIR):
-        print("  Cleaning up leftover temp folder...")
-        shutil.rmtree(TEMP_DIR, ignore_errors=True)
-
-    try:
-        temp_mixed_parent = os.path.join(OUTPUT_DIR, "_temp_mixed")
-        prune_old_subdirs(parent_dir=temp_mixed_parent, older_than_sec=24.0 * 3600.0)
-    except Exception:
-        pass
-
-    try:
-        for name in os.listdir(OUTPUT_DIR):
-            if name.lower() in {"_concat_list.txt"}:
-                p = os.path.join(OUTPUT_DIR, name)
-                try:
-                    if os.path.isfile(p):
-                        os.remove(p)
-                except Exception:
-                    pass
-    except Exception:
-        pass
-
-    try:
-        gc.collect()
-    except Exception:
-        pass
+    """Legacy entry point. Render transactions clean only their own staging paths."""
 
 
-atexit.register(startup_cleanup)
+def rotate_log(log_path=None):
+    path = log_path or LOG_FILE
+    if os.path.getsize(path) > LOG_MAX_BYTES:
+        os.replace(path, path + ".1")
 
-# ─── LOGGING ──────────────────────────────────────────────────────────────────
-def rotate_log():
-    if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_MAX_BYTES:
-        shutil.move(LOG_FILE, os.path.join(OUTPUT_DIR, "log_old.txt"))
-        print("  Log rotated to log_old.txt")
+
+_fallback_log = None
+_log_problem_reported = False
+
 
 def log(msg, also_print=True):
+    global _fallback_log, _log_problem_reported
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{timestamp}] {msg}"
     if also_print:
         print(line)
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    try:
+        _write_log(LOG_FILE, line)
+    except OSError as exc:
+        if not _log_problem_reported:
+            print(f"Could not write the slideshow log at {LOG_FILE}: {exc}", file=sys.stderr)
+            _log_problem_reported = True
+        try:
+            if _fallback_log is None:
+                import tempfile
+
+                _fallback_log = os.path.join(tempfile.mkdtemp(prefix="cot-logs-"), "make_show.log")
+                print(f"Slideshow log fallback: {_fallback_log}", file=sys.stderr)
+            _write_log(_fallback_log, line)
+        except OSError:
+            if not also_print:
+                print(line, file=sys.stderr)
+
+
+def _write_log(path, line):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    try:
+        rotate_log(path)
+    except FileNotFoundError:
+        pass
+    with open(path, "a", encoding="utf-8", errors="replace") as file:
+        file.write(line[-8192:] + "\n")
+
 
 def log_skip(filename, reason):
     log(f"  SKIP: {filename} — {reason}")
@@ -389,19 +388,18 @@ def select_final_settings(bpm, frames_per_image):
 # ─── IMAGE DATE ───────────────────────────────────────────────────────────────
 def get_image_date(filepath):
     try:
-        with Image.open(filepath) as img:
-            exif = img._getexif()
-            if exif:
-                dt_str = exif.get(36867)
-                if dt_str:
-                    return datetime.strptime(dt_str, "%Y:%m:%d %H:%M:%S").timestamp()
+        date = exif_capture_timestamp(filepath)
+        if date is not None:
+            return date
     except Exception:
+        # If EXIF is absent or corrupt, use file date. An unavailable HEIF
+        # decoder is handled explicitly before compilation begins.
         pass
     return os.path.getmtime(filepath)
 
 # ─── FOLDER SCANNING ──────────────────────────────────────────────────────────
 def get_jpg_files_in_folder(folder):
-    exts = {".jpg", ".jpeg"}
+    exts = IMAGE_EXTENSIONS
     return [
         os.path.join(folder, f)
         for f in os.listdir(folder)
@@ -410,92 +408,38 @@ def get_jpg_files_in_folder(folder):
     ]
 
 def get_image_files(folder):
-    """
-    Returns (images, source_folders).
-    Direct JPGs if present, else combines subfolders (skips 'exclude').
-    Sorted by EXIF date, fallback filename.
-    """
-    thumb_path = _find_single_file_anywhere(folder, "thumbnail.jpg")
-    final_path = _find_single_file_anywhere(folder, "final.jpg")
+    """Collect stills across the selected folder in capture order."""
+    from cot_core.media_timestamps import media_timestamp
 
-    def _is_special(p: str) -> bool:
-        if not p:
-            return False
-        pn = os.path.normpath(p)
-        if thumb_path and os.path.normpath(thumb_path) == pn:
-            return True
-        if final_path and os.path.normpath(final_path) == pn:
-            return True
-        return False
-
-    def _collect_images_recursive(start_dir: str):
-        imgs = []
-        srcs = []
-        try:
-            for root_dir, dirnames, filenames in os.walk(start_dir):
-                dirnames[:] = [
-                    d for d in dirnames
-                    if not d.startswith(".") and d.lower() != EXCLUDE_NAME
-                ]
-                files = [
-                    os.path.join(root_dir, f)
-                    for f in filenames
-                    if os.path.splitext(f)[1].lower() in {".jpg", ".jpeg"}
-                ]
-                files = [p for p in files if os.path.isfile(p) and not _is_special(p)]
-                if files:
-                    if root_dir not in srcs:
-                        srcs.append(root_dir)
-                    imgs.extend(files)
-        except Exception as e:
-            log(f"  ERROR scanning folders: {e}")
-
-        imgs.sort(key=lambda x: (get_image_date(x), os.path.basename(x).lower()))
-        return imgs, srcs
-
-    top_level_imgs = [
-        p for p in get_jpg_files_in_folder(folder)
-        if not _is_special(p)
-    ]
-    top_level_imgs.sort(key=lambda x: (get_image_date(x), os.path.basename(x).lower()))
-
-    sub_imgs = []
+    excluded = read_exclusions(folder)
+    images = []
     source_folders = []
-    try:
-        subs = sorted(
-            [e for e in os.scandir(folder)
-             if e.is_dir() and not e.name.startswith(".") and e.name.lower() != EXCLUDE_NAME],
-            key=lambda e: e.name.lower()
-        )
-        for sub in subs:
-            imgs, srcs = _collect_images_recursive(sub.path)
-            if imgs:
-                sub_imgs.extend(imgs)
-                for s in srcs:
-                    if s not in source_folders:
-                        source_folders.append(s)
-    except Exception as e:
-        log(f"  ERROR scanning subfolders: {e}")
+    for directory, subfolders, filenames in os.walk(folder):
+        subfolders[:] = [name for name in subfolders
+                         if not name.startswith(".") and name.casefold() != EXCLUDE_NAME]
+        stills = [os.path.join(directory, name) for name in filenames
+                  if os.path.splitext(name)[1].casefold() in IMAGE_EXTENSIONS
+                  and not reserved_role(name)]
+        selected = [path for path in stills if os.path.isfile(path)
+                    and normalize_exclusion(os.path.relpath(path, folder)) not in excluded]
+        if selected:
+            images.extend(selected)
+            source_folders.append(directory)
 
-    all_files = []
-    if top_level_imgs:
-        all_files.extend(top_level_imgs)
-        if folder not in source_folders:
-            source_folders.insert(0, folder)
-    if sub_imgs:
-        all_files.extend(sub_imgs)
+    images.sort(key=lambda path: (
+        media_timestamp(path, image=True)[0],
+        os.path.relpath(path, folder).casefold(), os.path.relpath(path, folder),
+    ))
+    return images, source_folders
 
-    return all_files, source_folders
 
 def find_final_jpg(folder, source_folders):
-    """
-    Find final.jpg. One=use, multiple=user picks, none=return None.
-    """
-    path = _find_single_file_anywhere(folder, "final.jpg")
-    if path and os.path.isfile(path):
-        log(f"  final.jpg: {path}")
-        return path
-    return None
+    """Compatibility name: find a unique final.* in any supported image format."""
+    path = final_image(folder, exclusions=read_exclusions(folder))
+    if path:
+        log(f"  Closing image: {path}")
+    return path or None
+
 
 def get_subfolders(root):
     try:
@@ -511,7 +455,7 @@ def get_subfolders(root):
         return []
 
 def count_images(folder):
-    exts = {".jpg", ".jpeg"}
+    exts = IMAGE_EXTENSIONS
     try:
         total = 0
         for root_dir, dirnames, filenames in os.walk(folder):
@@ -526,8 +470,16 @@ def count_images(folder):
     except Exception:
         return 0
 
-def output_exists(folder_name):
-    return os.path.isfile(os.path.join(OUTPUT_DIR, folder_name + ".mp4"))
+def output_exists(folder_name, *, stop_event=None):
+    path = os.path.join(OUTPUT_DIR, folder_name + ".mp4")
+    if not os.path.isfile(path):
+        return False
+    try:
+        validate_movie(path, ffprobe=_ffprobe(), stop_event=stop_event)
+    except (OSError, ValueError, TimeoutError):
+        return False
+    return True
+
 
 # ─── ROOT FOLDER BROWSER ──────────────────────────────────────────────────────
 def browse_root_folder(current):
@@ -575,7 +527,7 @@ def prepare_frame(filepath):
     """
     img = bg = fg = canvas = None
     try:
-        img = Image.open(filepath)
+        img = open_image(filepath)
         img = ImageOps.exif_transpose(img)
         if img.mode != "RGB":
             img = img.convert("RGB")
@@ -627,7 +579,7 @@ def prepare_frame(filepath):
 def make_fade_frames(arr, num_frames):
     """Yield fade-to-black frames via numpy vectorised multiply."""
     for i in range(num_frames):
-        factor = 1.0 - (i / num_frames)
+        factor = 1.0 - ((i + 1) / num_frames)
         faded  = (arr * factor).astype(np.uint8)
         yield faded.tobytes()
         del faded
@@ -644,6 +596,10 @@ def build_video(folder, images, output_path, frames_per_image,
     if not images:
         log("ERROR: No images.")
         return False
+
+    # Never start FFmpeg before confirming the codec needed by HEIF photos.
+    for filepath in images:
+        ensure_decoder(filepath)
 
     frames_last      = frames_hold + frames_fade
     total_images     = len(images)
@@ -679,150 +635,49 @@ def build_video(folder, images, output_path, frames_per_image,
     log(f"  Encoding...")
     start_time = time.time()
 
+    frames_written = 0
+    final_image_start = 0.0
+    process = None
     try:
-        process = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=10 * 1024 * 1024,
-            **_NO_WINDOW_FLAGS,
-        )
-
-        frames_written = 0
-        skipped        = 0
-
-        for img_num, filepath in enumerate(images):
-            if stop_event is not None and stop_event.is_set():
-                try:
-                    terminate_process(process)
-                except Exception:
-                    pass
-                try:
-                    process.wait(timeout=2)
-                except Exception:
-                    pass
+        with MediaProcess(cmd, stop_event=stop_event, pause_event=pause_event,
+                          accepts_input=True, capture_stdout=False, **_NO_WINDOW_FLAGS) as process:
+            for img_num, filepath in enumerate(images):
+                process.check(wait_for_resume=True)
+                arr = prepare_frame(filepath)
+                if arr is None:
+                    raise ValueError(f"Cannot decode selected still image: {filepath}")
+                is_last = img_num == total_images - 1
+                if is_last:
+                    final_image_start = frames_written / FPS
+                raw = arr.tobytes()
+                for _ in range(frames_hold if is_last else frames_per_image):
+                    process.write(raw)
+                    frames_written += 1
+                if is_last:
+                    for faded_bytes in make_fade_frames(arr, frames_fade):
+                        process.write(faded_bytes)
+                        frames_written += 1
+                elapsed = time.time() - start_time
+                print(f"    Image {img_num + 1}/{total_images} | "
+                      f"Frame {frames_written}/{est_total_frames} | {elapsed:.0f}s elapsed",
+                      end="\r")
+            print()
+            if frames_written <= 0:
+                raise ValueError("No frames were produced from the selected photos.")
+            result = process.finish()
+            if result.returncode:
+                log(f"  FFmpeg ERROR:\n{result.stderr[-2000:]}")
                 return False
-
-            while pause_event is not None and pause_event.is_set():
-                if stop_event is not None and stop_event.is_set():
-                    try:
-                        terminate_process(process)
-                    except Exception:
-                        pass
-                    return False
-                time.sleep(0.1)
-
-            is_last = (img_num == total_images - 1)
-
-            arr = prepare_frame(filepath)
-            if arr is None:
-                skipped += 1
-                continue
-
-            if is_last:
-                raw = arr.tobytes()
-                for _ in range(frames_hold):
-                    if stop_event is not None and stop_event.is_set():
-                        try:
-                            terminate_process(process)
-                        except Exception:
-                            pass
-                        return False
-                    while pause_event is not None and pause_event.is_set():
-                        if stop_event is not None and stop_event.is_set():
-                            try:
-                                terminate_process(process)
-                            except Exception:
-                                pass
-                            return False
-                        time.sleep(0.1)
-                    process.stdin.write(raw)
-                    frames_written += 1
-                del raw
-                for faded_bytes in make_fade_frames(arr, frames_fade):
-                    if stop_event is not None and stop_event.is_set():
-                        try:
-                            terminate_process(process)
-                        except Exception:
-                            pass
-                        return False
-                    while pause_event is not None and pause_event.is_set():
-                        if stop_event is not None and stop_event.is_set():
-                            try:
-                                terminate_process(process)
-                            except Exception:
-                                pass
-                            return False
-                        time.sleep(0.1)
-                    process.stdin.write(faded_bytes)
-                    frames_written += 1
-            else:
-                raw = arr.tobytes()
-                for _ in range(frames_per_image):
-                    if stop_event is not None and stop_event.is_set():
-                        try:
-                            terminate_process(process)
-                        except Exception:
-                            pass
-                        return False
-                    while pause_event is not None and pause_event.is_set():
-                        if stop_event is not None and stop_event.is_set():
-                            try:
-                                terminate_process(process)
-                            except Exception:
-                                pass
-                            return False
-                        time.sleep(0.1)
-                    process.stdin.write(raw)
-                    frames_written += 1
-                del raw
-
-            elapsed   = time.time() - start_time
-            valid_num = img_num + 1 - skipped
-            valid_tot = total_images - skipped
-            pct       = min(100, int(frames_written / est_total_frames * 100))
-            print(
-                f"    Image {valid_num}/{valid_tot} | "
-                f"Frame {frames_written}/{est_total_frames} ({pct}%) | "
-                f"{elapsed:.0f}s elapsed  ",
-                end="\r"
-            )
-
-            del arr
-            if img_num % GC_INTERVAL == 0:
-                gc.collect()
-
-        print()
-        log(f"  Pipe complete. {frames_written} frames, {skipped} skipped.")
-        log(f"  Waiting for FFmpeg...")
-
-        process.stdin.close()
-        stderr_output = process.stderr.read()
-        process.wait()
-
-        elapsed = time.time() - start_time
-        log(f"  Encode time: {elapsed:.1f}s")
-
-        if process.returncode != 0:
-            log(f"  FFmpeg ERROR:\n{stderr_output.decode(errors='replace')[-2000:]}")
-            return False
-
-    except BrokenPipeError:
-        log("  ERROR: FFmpeg pipe broke.")
-        try:
-            log(process.stderr.read().decode(errors='replace')[-2000:])
-        except Exception:
-            pass
+    except ProcessStopped:
         return False
-    except Exception as e:
-        log(f"  Exception: {e}")
+    except Exception as exc:
+        log(f"  Encoding failed: {exc}")
+        if process is not None and process.stderr_tail.strip():
+            log(process.stderr_tail.strip()[-2000:])
         return False
-    finally:
-        gc.collect()
 
-    actual_duration    = frames_written / FPS
-    actual_final_start = ((total_images - 1 - skipped) * frames_per_image) / FPS
-
+    actual_duration = frames_written / FPS
+    actual_final_start = final_image_start
     log(f"  Actual duration   : {actual_duration:.2f}s")
     log(f"  Actual final start: {actual_final_start:.2f}s")
     log(f"  Saved: {os.path.basename(output_path)}")
@@ -855,9 +710,18 @@ def browse_audio():
         return filepath
     return None
 
+def _ffprobe():
+    configured = _cfg_get("FFPROBE")
+    if configured:
+        return configured
+    candidate = os.path.join(os.path.dirname(FFMPEG), "ffprobe.exe")
+    return candidate if os.path.isfile(candidate) else "ffprobe"
+
+
 # ─── AUDIO MERGE ──────────────────────────────────────────────────────────────
 def add_audio(video_path, audio_path, total_duration,
-              final_image_start, audio_fade_sec, output_path):
+              final_image_start, audio_fade_sec, output_path, *,
+              stop_event=None, pause_event=None, overwrite=False):
     """
     Merge audio into video.
     Audio fade starts (audio_fade_sec) before final image — final image is silent.
@@ -886,12 +750,20 @@ def add_audio(video_path, audio_path, total_duration,
     ]
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, **_NO_WINDOW_FLAGS)
-        if result.returncode != 0:
-            log(f"  FFmpeg audio ERROR:\n{result.stderr[-2000:]}")
-            return False
-    except Exception as e:
-        log(f"  Audio exception: {e}")
+        with OutputTransaction(output_path, overwrite=overwrite) as output:
+            cmd[-1] = str(output.stage)
+            result = run_process(cmd, stop_event=stop_event, pause_event=pause_event,
+                                 **_NO_WINDOW_FLAGS)
+            if result.returncode != 0:
+                log(f"  FFmpeg audio ERROR:\n{result.stderr[-2000:]}")
+                return False
+            validate_movie(output.stage, ffprobe=_ffprobe(), stop_event=stop_event,
+                           expected_duration=total_duration, expected_audio=True)
+            output.commit(stop_event=stop_event)
+    except ProcessStopped:
+        return False
+    except (OSError, ValueError, TimeoutError) as exc:
+        log(f"  Audio exception: {exc}")
         return False
 
     log(f"  Merged: {os.path.basename(output_path)}")
@@ -932,7 +804,7 @@ def handle_existing(output_path):
 
 # ─── CORE: PROCESS ONE FOLDER ─────────────────────────────────────────────────
 def process_folder(folder, frames_per_image, frames_hold, frames_fade,
-                   audio_fade_sec, auto_audio_path=None, silent=False, *, stop_event=None, pause_event=None):
+                   audio_fade_sec, auto_audio_path=None, silent=False, *, stop_event=None, pause_event=None, interactive=True):
     """
     Build video for one folder.
     auto_audio_path: if set, apply this audio automatically (batch mode)
@@ -944,49 +816,50 @@ def process_folder(folder, frames_per_image, frames_hold, frames_fade,
     log(f"Processing: {folder_name}")
 
     images, source_folders = get_image_files(folder)
-    if not images:
-        log("  No JPG images found.")
+    if not images and not find_final_jpg(folder, source_folders):
+        log("  No supported still images found (JPG/PNG/WebP/HEIC/HEIF).")
         return None
 
     log(f"  {len(images)} images from {len(source_folders)} source folder(s).")
 
-    # Resolve final.jpg
+    # Append the designated closing still exactly once, after chronological photos.
     final_jpg = find_final_jpg(folder, source_folders)
     if final_jpg:
+        ensure_decoder(final_jpg)
         images = [img for img in images
-                  if os.path.normpath(img) != os.path.normpath(final_jpg)]
+                  if os.path.normcase(os.path.normpath(img)) != os.path.normcase(os.path.normpath(final_jpg))]
         images.append(final_jpg)
-        log(f"  Last image: final.jpg")
+        log(f"  Closing image last: {os.path.basename(final_jpg)}")
     else:
         log(f"  Last image: {os.path.basename(images[-1])} (last by date)")
 
     raw_output   = os.path.join(OUTPUT_DIR, folder_name + ".mp4")
-    final_output = handle_existing(raw_output)
+    prior_movie = os.path.lexists(raw_output)
+    final_output = handle_existing(raw_output) if interactive else raw_output
     if final_output is None:
         return None
 
-    result = build_video(
-        folder,
-        images,
-        final_output,
-        frames_per_image,
-        frames_hold,
-        frames_fade,
-        stop_event=stop_event,
-        pause_event=pause_event,
-    )
-    if not result:
-        if stop_event is not None and stop_event.is_set():
-            try:
-                if os.path.isfile(final_output):
-                    os.remove(final_output)
-                    log(f"  Deleted partial: {os.path.basename(final_output)}")
-            except Exception:
-                pass
-        log("  Video build failed.")
+    overwrite = interactive and prior_movie and final_output == raw_output
+    try:
+        with OutputTransaction(final_output, overwrite=overwrite, unique=not interactive) as output:
+            result = build_video(
+                folder, images, str(output.stage), frames_per_image,
+                frames_hold, frames_fade, stop_event=stop_event, pause_event=pause_event,
+            )
+            if not result:
+                log("  Movie stopped." if stop_event is not None and stop_event.is_set()
+                    else "  Video build failed.")
+                return None
+            _, total_duration, final_image_start = result
+            validate_movie(output.stage, ffprobe=_ffprobe(), stop_event=stop_event,
+                           expected_duration=total_duration, expected_audio=False)
+            final_output = output.commit(stop_event=stop_event)
+    except ProcessStopped:
+        log("  Movie stopped.")
         return None
-
-    _, total_duration, final_image_start = result
+    except (OSError, ValueError, TimeoutError) as exc:
+        log(f"  Movie could not be saved to {final_output}: {exc}")
+        return None
 
     # Silent — done
     if silent:
@@ -999,7 +872,7 @@ def process_folder(folder, frames_per_image, frames_hold, frames_fade,
         success = add_audio(
             final_output, auto_audio_path,
             total_duration, final_image_start,
-            audio_fade_sec, music_output
+            audio_fade_sec, music_output, stop_event=stop_event, pause_event=pause_event,
         )
         if success:
             log(f"  Saved with audio: {os.path.basename(music_output)}")
@@ -1010,6 +883,7 @@ def process_folder(folder, frames_per_image, frames_hold, frames_fade,
 
     # Interactive audio menu
     current_video = final_output
+    audio_created = False
     while True:
         print(f"\n  Ready: {os.path.basename(current_video)}")
         print(f"  Duration: {total_duration:.1f}s  |  Images: {len(images)}")
@@ -1043,14 +917,16 @@ def process_folder(folder, frames_per_image, frames_hold, frames_fade,
                 continue
             music_output = os.path.splitext(final_output)[0] + "_music.mp4"
             success = add_audio(
-                current_video, audio_path,
+                final_output, audio_path,
                 total_duration, final_image_start,
-                audio_fade_sec, music_output
+                audio_fade_sec, music_output, stop_event=stop_event, pause_event=pause_event,
+                overwrite=audio_created,
             )
             if not success:
                 print("  Audio merge failed.")
                 continue
             current_video = music_output
+            audio_created = True
             while True:
                 print(f"\n  P. Play   C. Change music   A. Accept   Q. Quit")
                 c2 = input("  Choice: ").strip().upper()
@@ -1117,6 +993,8 @@ def mode_batch_silent(subfolders, frames_per_image, frames_hold,
     total   = len(subfolders)
     done    = 0
     skipped = 0
+    completed = []
+    failed = 0
 
     for folder in subfolders:
         if stop_event is not None and stop_event.is_set():
@@ -1129,29 +1007,39 @@ def mode_batch_silent(subfolders, frames_per_image, frames_hold,
                 break
             time.sleep(0.1)
 
+        if stop_event is not None and stop_event.is_set():
+            break
         folder_name = os.path.basename(folder)
-        if skip_done and output_exists(folder_name):
-            log(f"  Skipping [DONE]: {folder_name}")
-            skipped += 1
+        try:
+            if skip_done and output_exists(folder_name, stop_event=stop_event):
+                log(f"  Skipping [DONE]: {folder_name}")
+                skipped += 1
+                continue
+            if count_images(folder) == 0:
+                log(f"  No images: {folder_name}")
+                skipped += 1
+                continue
+            finished = process_folder(
+                folder, frames_per_image, frames_hold, frames_fade, audio_fade_sec,
+                silent=True, stop_event=stop_event, pause_event=pause_event,
+                interactive=interactive,
+            )
+        except ProcessStopped:
+            break
+        except (OSError, ValueError, RuntimeError) as exc:
+            log(f"  {folder_name}: {exc}")
+            failed += 1
             continue
-        img_count = count_images(folder)
-        if img_count == 0:
-            log(f"  No images: {folder_name}")
-            skipped += 1
-            continue
-        process_folder(
-            folder,
-            frames_per_image,
-            frames_hold,
-            frames_fade,
-            audio_fade_sec,
-            silent=True,
-            stop_event=stop_event,
-            pause_event=pause_event,
-        )
-        done += 1
+        if finished:
+            completed.append((os.path.abspath(folder), os.path.abspath(finished)))
+            done += 1
+        elif stop_event is None or not stop_event.is_set():
+            failed += 1
 
-    log(f"\nBatch silent complete. {done} processed, {skipped} skipped of {total}.")
+    log(f"\nBatch silent complete. {done} processed, {skipped} skipped, "
+        f"{failed} failed of {total}.")
+    return completed
+
 
 # ─── MODE C: BATCH WITH AUDIO ─────────────────────────────────────────────────
 def mode_batch_audio(subfolders, frames_per_image, frames_hold,
@@ -1318,7 +1206,7 @@ def mode_add_audio_existing(audio_fade_sec):
                 [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", video_path],
             ):
                 try:
-                    result = subprocess.run(cmd, capture_output=True, text=True, **_NO_WINDOW_FLAGS)
+                    result = run_process(cmd, timeout_sec=PROBE_TIMEOUT, **_NO_WINDOW_FLAGS)
                     stdout = (result.stdout or "").strip()
                     stderr = (result.stderr or "").strip()
 
@@ -1343,7 +1231,8 @@ def mode_add_audio_existing(audio_fade_sec):
             final_image_start = max(0.0, total_duration - 4.0)
 
             music_output = os.path.splitext(video_path)[0] + "_music.mp4"
-            if os.path.exists(music_output):
+            overwrite_music = os.path.exists(music_output)
+            if overwrite_music:
                 print(f"\n  {os.path.basename(music_output)} already exists.")
                 print("  O. Overwrite   S. Skip")
                 c2 = input("  Choice: ").strip().upper()
@@ -1352,16 +1241,13 @@ def mode_add_audio_existing(audio_fade_sec):
                     continue
 
             add_audio(video_path, audio_path, total_duration,
-                      final_image_start, audio_fade_sec, music_output)
+                      final_image_start, audio_fade_sec, music_output, overwrite=overwrite_music)
 
     log("Add audio to existing complete.")
 
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 def main():
     refresh_runtime_config()
-    startup_cleanup()
-    rotate_log()
-
     print("=" * 60)
     print(f"  make_show.py  v{VERSION}  — Slideshow Video Generator")
     print(f"  Output : {OUTPUT_DIR}")

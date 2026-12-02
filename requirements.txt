@@ -2,6 +2,7 @@ customtkinter==5.2.2
 tkinterdnd2==0.3.0
 requests
 Pillow
+pillow-heif==1.8.1
 numpy
 opencv-python
 ImageHash
@@ -10,3 +11,4 @@ google-auth-oauthlib
 google-auth-httplib2
 google-api-python-client
 pyreadline3
+psutil

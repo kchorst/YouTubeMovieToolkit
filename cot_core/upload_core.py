@@ -42,14 +42,24 @@ def run_uploads(
     dry_run: bool = False,
     reload_module: bool = True,
     log_cb: Optional[Callable[[str], None]] = None,
-) -> None:
+    selected_movies: Optional[list[str]] = None,
+    privacy_override: Optional[str] = None,
+    upload_options: Optional[dict] = None,
+    cancel_event=None,
+    approved_review=None,
+    service=None,
+    progress=None,
+) -> dict:
     _ensure_repo_root_on_path()
 
     if log_cb is not None:
-        log_cb("Starting uploads..." if not dry_run else "Starting dry run uploads...")
+        log_cb("Starting selected uploads..." if not dry_run else "Previewing selected uploads...")
 
     import youtube_upload
     if reload_module:
         importlib.reload(youtube_upload)
 
-    youtube_upload.run_uploads(dry_run=dry_run)
+    return youtube_upload.run_uploads(dry_run=dry_run, selected_movies=selected_movies,
+                                      privacy_override=privacy_override, upload_options=upload_options,
+                                      cancel_event=cancel_event, approved_review=approved_review,
+                                      service=service, progress=progress)

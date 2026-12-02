@@ -9,6 +9,7 @@ def run_batch_metadata(
     *,
     reload_module: bool = True,
     log_cb: Optional[Callable[[str], None]] = None,
+    cancel_event=None,
 ) -> None:
     """Prompt-free entrypoint for Metadata Mode C (batch).
 
@@ -31,7 +32,7 @@ def run_batch_metadata(
     if reload_module:
         importlib.reload(youtube_meta)
 
-    youtube_meta.mode_batch(root, offer_next_step=False)
+    youtube_meta.mode_batch(root, offer_next_step=False, cancel_event=cancel_event)
 
 
 def run_refresh_thumbnails(
@@ -39,6 +40,7 @@ def run_refresh_thumbnails(
     *,
     reload_module: bool = True,
     log_cb: Optional[Callable[[str], None]] = None,
+    cancel_event=None,
 ) -> None:
     """Prompt-free entrypoint to refresh thumbnail paths in the CSV.
 
@@ -59,4 +61,4 @@ def run_refresh_thumbnails(
     if reload_module:
         importlib.reload(youtube_meta)
 
-    youtube_meta.refresh_thumbnails(root, offer_next_step=False)
+    youtube_meta.refresh_thumbnails(root, offer_next_step=False, cancel_event=cancel_event)

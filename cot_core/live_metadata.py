@@ -5,23 +5,7 @@ from typing import Any, Callable, Dict, List
 import sys
 
 
-def _is_timeout_exc(exc: BaseException) -> bool:
-    # googleapiclient can raise timeouts from different layers depending on transport
-    if isinstance(exc, TimeoutError):
-        return True
-    if isinstance(exc, OSError):
-        # Common Windows timeout codes: 10060 (connection timed out)
-        try:
-            return getattr(exc, "winerror", None) in (10060, 10061)
-        except Exception:
-            return False
-    return False
-
-
-def _sleep_backoff(attempt: int) -> None:
-    import time
-
-    time.sleep(min(6.0, 1.5 * attempt))
+from cot_core.youtube_requests import RequestBudget
 
 
 def _import_youtube_upload():
@@ -35,12 +19,13 @@ def _import_youtube_upload():
         ) from e
 
 
-def authenticate():
+def authenticate(*, budget=None):
     yt_upload = _import_youtube_upload()
-    return yt_upload.authenticate()
+    budget = budget or RequestBudget.start(120)
+    return yt_upload.authenticate(cancel_event=budget.cancel_event, deadline=budget.deadline)
 
 
-def get_channel_id(youtube: Any) -> str:
+def get_channel_id(youtube: Any, *, budget=None) -> str:
     try:
         import cot_config as _cfg
         _cfg.load(gui_mode=True)
@@ -49,23 +34,8 @@ def get_channel_id(youtube: Any) -> str:
 
     preferred = _cfg.get("YT_CHANNEL_ID", "") if _cfg else ""
 
-    last_exc: Exception | None = None
-    response = None
-    for attempt in range(1, 4):
-        try:
-            response = youtube.channels().list(part="id,snippet", mine=True).execute()
-            last_exc = None
-            break
-        except Exception as e:
-            last_exc = e
-            if _is_timeout_exc(e) and attempt < 3:
-                _sleep_backoff(attempt)
-                continue
-            raise
-
-    if last_exc is not None or response is None:
-        raise RuntimeError("Connection to YouTube API timed out while fetching channel list.") from last_exc
-
+    budget = budget or RequestBudget.start(120)
+    response = budget.read(youtube.channels().list(part="id,snippet", mine=True), attempts=3)
     items = response.get("items", [])
     if not items:
         raise RuntimeError("No channel found for this account.")
@@ -77,8 +47,10 @@ def get_channel_id(youtube: Any) -> str:
         if cid:
             channels.append((cid, title))
 
-    if preferred and any(cid == preferred for cid, _t in channels):
-        return preferred
+    if preferred:
+        if any(cid == preferred for cid, _title in channels):
+            return preferred
+        raise PermissionError("The connected account does not have access to the channel selected in Settings.")
 
     if len(channels) == 1:
         chosen = channels[0][0]
@@ -96,8 +68,7 @@ def get_channel_id(youtube: Any) -> str:
         is_tty = False
 
     if not is_tty:
-        # Non-interactive: pick the first channel.
-        return channels[0][0]
+        raise RuntimeError("Multiple YouTube channels are connected. Select the intended YT_CHANNEL_ID in Settings before editing live videos; no channel was chosen automatically.")
 
     print("\n  Multiple YouTube channels detected for this Google account:")
     for i, (cid, title) in enumerate(channels, 1):
@@ -123,26 +94,9 @@ def get_channel_id(youtube: Any) -> str:
     return chosen
 
 
-def fetch_all_channel_videos(youtube: Any, channel_id: str) -> List[Dict[str, Any]]:
-    from googleapiclient.errors import HttpError
-
-    last_exc: Exception | None = None
-    ch_resp = None
-    for attempt in range(1, 4):
-        try:
-            ch_resp = youtube.channels().list(part="contentDetails", id=channel_id).execute()
-            last_exc = None
-            break
-        except Exception as e:
-            last_exc = e
-            if _is_timeout_exc(e) and attempt < 3:
-                _sleep_backoff(attempt)
-                continue
-            raise
-
-    if last_exc is not None or ch_resp is None:
-        raise RuntimeError("Connection to YouTube API timed out while fetching uploads playlist.") from last_exc
-
+def fetch_all_channel_videos(youtube: Any, channel_id: str, *, budget=None) -> List[Dict[str, Any]]:
+    budget = budget or RequestBudget.start(180)
+    ch_resp = budget.read(youtube.channels().list(part="contentDetails", id=channel_id), attempts=3)
     try:
         uploads_playlist = (
             ch_resp["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
@@ -153,6 +107,7 @@ def fetch_all_channel_videos(youtube: Any, channel_id: str) -> List[Dict[str, An
     video_ids: List[str] = []
     seen_video_ids = set()
     page_token = None
+    seen_pages = set()
     while True:
         params = {
             "part": "contentDetails",
@@ -162,25 +117,7 @@ def fetch_all_channel_videos(youtube: Any, channel_id: str) -> List[Dict[str, An
         if page_token:
             params["pageToken"] = page_token
 
-        try:
-            resp = None
-            last_exc = None
-            for attempt in range(1, 4):
-                try:
-                    resp = youtube.playlistItems().list(**params).execute()
-                    last_exc = None
-                    break
-                except Exception as e:
-                    last_exc = e
-                    if _is_timeout_exc(e) and attempt < 3:
-                        _sleep_backoff(attempt)
-                        continue
-                    raise
-
-            if last_exc is not None or resp is None:
-                raise RuntimeError("Connection to YouTube API timed out while fetching playlist items.") from last_exc
-        except HttpError as e:
-            raise RuntimeError(f"Error fetching playlist items: {e}") from e
+        resp = budget.read(youtube.playlistItems().list(**params), attempts=3)
 
         for item in resp.get("items", []):
             vid_id = item["contentDetails"]["videoId"]
@@ -192,6 +129,9 @@ def fetch_all_channel_videos(youtube: Any, channel_id: str) -> List[Dict[str, An
         page_token = resp.get("nextPageToken")
         if not page_token:
             break
+        if page_token in seen_pages:
+            raise RuntimeError("YouTube repeated a page. Refresh the channel before making changes.")
+        seen_pages.add(page_token)
 
     if not video_ids:
         return []
@@ -200,26 +140,7 @@ def fetch_all_channel_videos(youtube: Any, channel_id: str) -> List[Dict[str, An
     seen_videos = set()
     for i in range(0, len(video_ids), 50):
         batch_ids = ",".join(video_ids[i : i + 50])
-        try:
-            resp = None
-            last_exc = None
-            for attempt in range(1, 4):
-                try:
-                    resp = youtube.videos().list(part="snippet,status", id=batch_ids).execute()
-                    last_exc = None
-                    break
-                except Exception as e:
-                    last_exc = e
-                    if _is_timeout_exc(e) and attempt < 3:
-                        _sleep_backoff(attempt)
-                        continue
-                    raise
-
-            if last_exc is not None or resp is None:
-                raise RuntimeError("Connection to YouTube API timed out while fetching video details.") from last_exc
-        except HttpError as e:
-            raise RuntimeError(f"Error fetching video details: {e}") from e
-
+        resp = budget.read(youtube.videos().list(part="snippet,status", id=batch_ids), attempts=3)
         for item in resp.get("items", []):
             yt_id = item["id"]
             if yt_id in seen_videos:
@@ -250,9 +171,9 @@ def fetch_all_channel_videos(youtube: Any, channel_id: str) -> List[Dict[str, An
     return videos
 
 
-def get_live_video_metadata(youtube: Any, youtube_id: str) -> Dict[str, Any] | None:
+def get_live_video_metadata(youtube: Any, youtube_id: str, *, budget=None) -> Dict[str, Any] | None:
     yt_upload = _import_youtube_upload()
-    return yt_upload.get_live_video_metadata(youtube, youtube_id)
+    return yt_upload.get_live_video_metadata(youtube, youtube_id, budget=budget)
 
 
 def push_metadata_update(
@@ -263,14 +184,17 @@ def push_metadata_update(
     tags_str: str,
     *,
     privacy: str | None = None,
-    category: str = "19",
-    made_for_kids: bool = False,
-    license: str = "youtube",
-    embeddable: bool = True,
-    public_stats: bool = True,
-    default_language: str = "en",
-    audio_language: str = "en",
-    paid_promo: bool = False,
+    category: str | None = None,
+    made_for_kids: bool | None = None,
+    license: str | None = None,
+    embeddable: bool | None = None,
+    public_stats: bool | None = None,
+    default_language: str | None = None,
+    audio_language: str | None = None,
+    paid_promo: bool | None = None,
+    contains_synthetic_media: bool | None = None,
+    raise_errors: bool = False,
+    changed=None, expected=None, expected_channel_id=None, budget=None,
 ) -> bool:
     yt_upload = _import_youtube_upload()
     return yt_upload.push_metadata_update(
@@ -288,8 +212,37 @@ def push_metadata_update(
         default_language=default_language,
         audio_language=audio_language,
         paid_promo=paid_promo,
+        contains_synthetic_media=contains_synthetic_media,
+        raise_errors=raise_errors, changed=changed, expected=expected,
+        expected_channel_id=expected_channel_id, budget=budget,
     )
 
+
+
+
+def delete_owned_video(youtube: Any, youtube_id: str, expected_channel_id: str, *, budget=None) -> bool:
+    """Delete exactly one owned video, only after verifying YouTube channel identity.
+
+    This must only be called after UI double-confirmation and typing the full ID.
+    Playlist membership removal uses playlistItems.delete, never this endpoint.
+    """
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", str(youtube_id or "")):
+        raise ValueError("Invalid YouTube video ID; deletion blocked.")
+    if not expected_channel_id or not expected_channel_id.startswith("UC"):
+        raise ValueError("No confirmed YouTube channel ID; deletion blocked.")
+    budget = budget or RequestBudget.start(120)
+    response = budget.read(youtube.videos().list(part="snippet", id=youtube_id))
+    items = response.get("items", [])
+    if len(items) != 1 or items[0].get("id") != youtube_id:
+        raise RuntimeError("Video not found for the connected account; deletion blocked.")
+    actual_channel = (items[0].get("snippet") or {}).get("channelId", "")
+    if actual_channel != expected_channel_id:
+        raise PermissionError("Video channel does not match your selected YouTube channel; deletion blocked.")
+    # A successful execute() means the API accepted the request; eventual listing
+    # propagation is separate and cannot be claimed to have completed instantly.
+    budget.mutate(youtube.videos().delete(id=youtube_id))
+    return True
 
 def bulk_privacy_change(
     youtube: Any,
@@ -300,6 +253,7 @@ def bulk_privacy_change(
     dry_run: bool = False,
     sleep_seconds: float = 0.5,
     progress_cb: Callable[[int, int, Dict[str, Any], str], None] | None = None,
+    budget=None,
 ) -> Dict[str, int]:
     """Bulk-update privacy for eligible videos.
 
@@ -323,7 +277,9 @@ def bulk_privacy_change(
 
     import time as _time
 
+    budget = budget or RequestBudget.start(180)
     for i, v in enumerate(targets, 1):
+        budget.check()
         if progress_cb:
             progress_cb(i, total, v, "starting")
 
@@ -341,6 +297,7 @@ def bulk_privacy_change(
                 v.get("description", ""),
                 "",
                 privacy=new_privacy,
+                changed={"privacy"}, budget=budget, raise_errors=True,
             )
             if ok:
                 v["privacy"] = new_privacy

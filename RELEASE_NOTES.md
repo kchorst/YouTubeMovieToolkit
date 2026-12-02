@@ -1,4 +1,41 @@
-# Release Notes v4.3.19
+# Release Notes v4.3.26
+
+- **Upload window opens reliably.** The tool now keeps signalling that its window is ready until it is visible, and the launcher waits up to 60 seconds. This fixes "The tool did not signal that its window had opened" when Upload was slow to load.
+- **Launcher stays out of the way.** When one tool hands off to another (Create Movie → Local Metadata → Upload), the launcher stays hidden until the last tool closes and no longer allows a duplicate tool to start meanwhile.
+- **Batch Metadata for Finished MP4s:** uploaded movies show a green ✔ status and needs-attention rows show amber. The summary reports uploaded and to-do counts. **Review Next Pending (n)** walks through unreviewed AI drafts one after another. **Stage for Upload** closes the window only after Upload is ready.
+- **Local Metadata:** the Upload-handoff screen refreshes its Upload button after batch drafts are saved. The unused **Review Source-Folder Batch Drafts** button was removed; use **Batch Metadata for Finished MP4s**.
+- **Upload:** Audience, altered-content disclosure and license are remembered from your last upload as defaults. Approval and the exact-upload review are still required each time. **Open Local Metadata / Link MP4** asks before it clears checked movies.
+- The Create Movies batch review screen points to the finished-folder batch tool.
+
+## Release Notes v4.3.25
+
+Batch metadata shows a completed-movie progress bar and an animated activity indicator while local AI runs. Film filenames and metadata statuses are shown on separate lines and use the available row width.
+
+## Release Notes v4.3.24
+
+- Browse a folder of finished MP4s from Local Metadata or Upload.
+- Generate and save local AI drafts for movies without linked metadata. New batch AI drafts stay pending until reviewed and saved.
+- Author or edit one movie at a time, acknowledge individual and batch saves in dialogs, and stage one reviewed MP4 for explicit upload approval.
+
+## v4.3.23 record
+
+- Create Movies — Batch Folders continues with usable media when a selected photo, video, or flipbook fails. The batch log and per-run report identify omitted files, and Batch Review flags affected movies. The next folder still runs if a trip has no usable media.
+
+## v4.3.22 record
+
+- Flipbook preparation checks pathname metadata and open-file metadata independently. This prevents a Windows timestamp difference between those two APIs from rejecting an unchanged source clip. A detected change still blocks the affected trip.
+
+## v4.3.21 record
+
+- Media Prep Analyze lists unreadable video clips and checks the rest of the selection. The streamed GUI shows a warning with the unreadable count.
+- Flipbook Apply identifies a selected unreadable clip and retains the requirement to restore or explicitly exclude it before preparing that trip.
+
+## v4.3.20 record
+
+- Media Prep Analyze and Apply use the selected source folder without a second folder prompt. Projects selected by absolute path also work when the configured Pictures folder is unavailable.
+- If the terminal input closes after Media Prep finishes, the launcher keeps the operation's exit status.
+
+## v4.3.19 record
 
 - Earlier upload recovery shows the movie and channel in one larger dialog. Users can allow a retry with one button after checking Studio, or record a video they found.
 

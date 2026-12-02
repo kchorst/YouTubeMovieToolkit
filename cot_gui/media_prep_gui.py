@@ -4,14 +4,19 @@ import json
 import subprocess
 import threading
 import re
+import tempfile
+from pathlib import Path
 from typing import Optional
 from datetime import datetime
 
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
 
-from cot_gui.cot_base_gui import CotBaseWindow, SCRIPTS_DIR
-from cot_core.launch_utils import launch_interactive_windows, launch_streamed_hidden
+from cot_gui.cot_base_gui import CotBaseWindow, SCRIPTS_DIR, handoff_to_next
+from cot_core.version_info import APP_VERSION
+from cot_core.launch_utils import launch_streamed_hidden
+from cot_core.media_prep_terminal import ANALYSIS_WARNING_PREFIX, OPEN_MOVIE_REQUESTED
+from cot_core.settings_store import settings_dir
 from cot_core.logging_utils import log_exception
 from cot_core.process_utils import terminate_process
 from cot_core.last_run_utils import LastRunArtifact
@@ -43,28 +48,39 @@ CREATE_NO_WINDOW = 0x08000000
 class MediaPrepGui(CotBaseWindow):
     def __init__(self):
         super().__init__(
-            title="Media Prep",
-            subtitle="Curate backlog + generate flipbook previews",
+            title="Prepare & Review Images / Clips",
+            subtitle="Select source media, exclude unwanted items, prepare optional flipbooks",
             width=720,
             height=560,
         )
         try:
             self.grid_rowconfigure(1, weight=1)
             self.grid_rowconfigure(3, weight=0)
-            self._log_box.configure(height=120)
+            self._log_box.configure(height=max(32, min(120, self._window_client_height // 7)))
         except Exception:
             pass
         self._last_analyze_preset: Optional[str] = None
         self._enable_apply_var = ctk.BooleanVar(value=False)
         self._stream_to_gui_var = ctk.BooleanVar(value=False)
         self._proc: Optional[subprocess.Popen] = None
+        self._running = False
+        self._stop_file = None
+        self._stop_requested = False
         self._build_options()
         self._build_action_buttons()
+
+    def _can_navigate(self):
+        if self._running:
+            messagebox.showwarning("Media Prep in progress",
+                "Stop Media Prep and wait for it to finish before leaving this screen.", parent=self)
+            return False
+        return super()._can_navigate()
 
     def _build_options(self):
         # Use a scrollable container so the UI fits on smaller screens.
         self._opts_scroll = ctk.CTkScrollableFrame(self.options_frame)
         self._opts_scroll.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
+        self.options_frame.grid_configure(sticky="nsew")
         self.options_frame.grid_rowconfigure(0, weight=1)
         self.options_frame.grid_columnconfigure(0, weight=1)
         parent = self._opts_scroll
@@ -77,7 +93,7 @@ class MediaPrepGui(CotBaseWindow):
         ).grid(row=0, column=0, columnspan=4, sticky="w", padx=12, pady=(10, 4))
 
         # Root folder
-        ctk.CTkLabel(parent, text="Pictures folder:", anchor="w").grid(
+        ctk.CTkLabel(parent, text="Source Folder:", anchor="w").grid(
             row=1, column=0, sticky="w", padx=12, pady=6
         )
         default_root = cfg.get("PICTURES_DIR", "") if HAS_CONFIG else ""
@@ -90,7 +106,7 @@ class MediaPrepGui(CotBaseWindow):
         )
 
         # Project folder
-        ctk.CTkLabel(parent, text="Project:", anchor="w").grid(
+        ctk.CTkLabel(parent, text="Optional subfolder:", anchor="w").grid(
             row=2, column=0, sticky="w", padx=12, pady=6
         )
         self._project_var = ctk.StringVar(value="")
@@ -117,10 +133,10 @@ class MediaPrepGui(CotBaseWindow):
         ).grid(row=3, column=0, sticky="w", padx=12, pady=(10, 4))
 
         self._do_curate = ctk.BooleanVar(value=True)
-        self._do_flipbook = ctk.BooleanVar(value=True)
+        self._do_flipbook = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
             parent,
-            text="Scan photos for images to exclude (moves rejects to Exclude)",
+            text="Find photos to exclude from movie (originals stay untouched)",
             variable=self._do_curate,
         ).grid(row=4, column=0, columnspan=4, sticky="w", padx=16, pady=3)
         ctk.CTkCheckBox(
@@ -258,7 +274,7 @@ class MediaPrepGui(CotBaseWindow):
 
         ctk.CTkLabel(
             self._apply_frame,
-            text="Step 2: Apply (moves rejects to Exclude)",
+            text="Step 2: Apply exclusions (leave originals untouched)",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color="#b45309",
             anchor="w",
@@ -346,7 +362,7 @@ class MediaPrepGui(CotBaseWindow):
         self._sec_entry.configure(state="normal" if flip_on else "disabled")
         self._overwrite_cb.configure(state="normal" if flip_on else "disabled")
 
-        apply_enabled = bool(self._enable_apply_var.get())
+        apply_enabled = not self._running and bool(self._enable_apply_var.get())
         # Only allow Apply when the user explicitly enables it.
         self.apply_btn.configure(state="normal" if apply_enabled else "disabled")
 
@@ -377,8 +393,10 @@ class MediaPrepGui(CotBaseWindow):
 
     def _open_threshold_editor(self):
         project_path = self._resolve_project_path()
+        if self._running:
+            return
         if not project_path:
-            messagebox.showerror("No Project", "Please select a valid project folder.")
+            messagebox.showerror("No Project", "Please select an existing Source Folder.")
             return
 
         cot_dir = os.path.join(project_path, ".cot")
@@ -410,17 +428,18 @@ class MediaPrepGui(CotBaseWindow):
                         th[k] = th_state.get(k)
 
         win = ctk.CTkToplevel(self)
-        win.title("Curation Thresholds")
-        win.geometry("560x520")
-        win.resizable(False, False)
+        win.title(f"Curation Thresholds — Toolkit v{APP_VERSION}")
+        from cot_core.window_geometry import fit_dialog_to_screen
+        fit_dialog_to_screen(win, width=560, height=520)
+        win.resizable(True, True)
         try:
             win.attributes("-topmost", True)
             win.after(300, lambda: win.attributes("-topmost", False))
         except Exception:
             pass
 
-        wrap = ctk.CTkFrame(win)
-        wrap.pack(fill="both", expand=True, padx=12, pady=12)
+        wrap = ctk.CTkScrollableFrame(win)
+        wrap.pack(fill="both", expand=True, padx=12, pady=(12, 2))
         wrap.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
@@ -492,8 +511,9 @@ class MediaPrepGui(CotBaseWindow):
         )
         r += 1
 
-        btns = ctk.CTkFrame(wrap, fg_color="transparent")
-        btns.grid(row=r, column=0, columnspan=2, sticky="ew", padx=8, pady=(10, 8))
+        # Save/Close must remain reachable when threshold fields need scrolling.
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(fill="x", padx=12, pady=(4, 10))
         btns.grid_columnconfigure((0, 1, 2), weight=1)
 
         def _parse_float(var: ctk.StringVar, name: str) -> float:
@@ -607,6 +627,8 @@ class MediaPrepGui(CotBaseWindow):
             if os.path.isdir(p):
                 return p
 
+        if root and os.path.isdir(root):
+            return root
         return None
 
     def _build_action_buttons(self):
@@ -642,10 +664,15 @@ class MediaPrepGui(CotBaseWindow):
             text="Stop",
             command=self._stop_stream,
             height=38,
-            fg_color="#991b1b",
+            fg_color=("#B0B0B0", "#555555"),
         )
         self.stop_btn.grid(row=0, column=3, padx=6, pady=8, sticky="ew")
         self.stop_btn.configure(state="disabled")
+
+        ctk.CTkButton(
+            self.buttons_frame, text="Review / Exclude Media",
+            command=self._choose_media,
+        ).grid(row=1, column=0, columnspan=3, padx=6, pady=5, sticky="ew")
 
         ctk.CTkButton(
             self.buttons_frame,
@@ -655,28 +682,61 @@ class MediaPrepGui(CotBaseWindow):
             command=self.clear_log,
         ).grid(row=0, column=4, padx=(6, 0), pady=8, sticky="ew")
 
+    def _choose_media(self):
+        """First-use media picker; writes only the selection manifest."""
+        from cot_gui.media_picker import open_media_picker
+        source = self._resolve_project_path()
+        try:
+            open_media_picker(self, source, on_saved=lambda total, skipped:
+                              self.log(f"Saved exclusions: {total - skipped} included, {skipped} excluded; source files untouched.", "success"))
+        except Exception as exc:
+            messagebox.showerror("Review / Exclude Media", str(exc), parent=self)
+
     def _set_running_state(self, running: bool) -> None:
         try:
             self.analyze_btn.configure(state="disabled" if running else "normal")
         except Exception:
             pass
         try:
-            self.apply_btn.configure(state="disabled" if running else "normal")
+            self.apply_btn.configure(state="normal" if not running and self._enable_apply_var.get() else "disabled")
         except Exception:
             pass
         try:
-            self.stop_btn.configure(state="normal" if running else "disabled")
+            self.stop_btn.configure(state="normal" if running else "disabled", fg_color="#991b1b" if running else ("#B0B0B0", "#555555"))
         except Exception:
             pass
 
     def _stop_stream(self) -> None:
-        if self._proc is None:
+        if not self._running or self._stop_requested:
             return
-        self.log("Stop requested. Terminating Media Prep...", "info")
+        self._stop_requested = True
+        self.stop_btn.configure(state="disabled")
+        self.set_status("Stopping Media Prep…")
+        self.log("Stop requested. Finishing the current operation safely.", "info")
+        marker = self._stop_file
+        delay = 3500
         try:
-            terminate_process(self._proc, log_path=os.path.join(SCRIPTS_DIR, "launcher_log.txt"))
-        except Exception:
-            pass
+            marker.touch(exist_ok=True)
+        except OSError as exc:
+            self.log(f"Could not signal the worker: {exc}", "error")
+            delay = 0
+
+        def force_stop():
+            if not self._running or self._stop_file != marker:
+                return
+            proc = self._proc
+            if proc is None:
+                self.after(200, force_stop)
+                return
+            if proc.poll() is None:
+                def stop_worker():
+                    try:
+                        terminate_process(proc, timeout_sec=0.7)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        self.log(f"Media Prep could not be stopped: {exc}", "error")
+                threading.Thread(target=stop_worker, daemon=True).start()
+
+        self.after(delay, force_stop)
 
     def _run_analyze(self):
         self._last_analyze_preset = self._analyze_keep_var.get().strip()
@@ -688,7 +748,7 @@ class MediaPrepGui(CotBaseWindow):
         km = self._apply_keep_var.get().strip()
         proceed = messagebox.askyesno(
             "Apply Curation",
-            "Apply will MOVE files into the project's Exclude folder.\n\n"
+            "Apply will only mark excluded files in .cot/show_exclude.json.\nOriginal files remain untouched.\n\n"
             f"Apply preset: {km}\n\n"
             "Recommendation: run Analyze first to review the summary before applying.\n\n"
             "Proceed?",
@@ -701,8 +761,10 @@ class MediaPrepGui(CotBaseWindow):
 
     def _run(self, *, mode: str):
         project_path = self._resolve_project_path()
+        if self._running:
+            return
         if not project_path:
-            messagebox.showerror("No Project", "Please select a valid project folder.")
+            messagebox.showerror("No Project", "Please select an existing Source Folder.")
             return
 
         project_path = os.path.normpath(project_path)
@@ -710,7 +772,7 @@ class MediaPrepGui(CotBaseWindow):
         do_curate = bool(self._do_curate.get())
         do_flip = bool(self._do_flipbook.get())
         if (not do_curate) and (not do_flip):
-            messagebox.showerror("No Stages", "Please enable at least one stage (Curation and/or Flipbooks).")
+            self._prompt_next_tool(project_path=project_path)
             return
 
         is_analyze = mode == "analyze"
@@ -730,7 +792,8 @@ class MediaPrepGui(CotBaseWindow):
                 return
 
         cmd = [
-            sys.executable.replace("pythonw.exe", "python.exe"),
+            str(Path(sys.executable).with_name("python.exe"))
+            if Path(sys.executable).name.lower() == "pythonw.exe" else sys.executable,
             "-u",
             os.path.join(SCRIPTS_DIR, "cot_media_prep.py"),
             "--project",
@@ -792,221 +855,165 @@ class MediaPrepGui(CotBaseWindow):
         label = "ANALYZE" if is_analyze else "APPLY"
 
         self.clear_log()
-        if bool(self._stream_to_gui_var.get()):
+        if self._stream_to_gui_var.get() or sys.platform != "win32":
             self.set_status(f"{label}: running in GUI")
             self.log("Launching Media Prep (streaming output to GUI)...", "info")
         else:
             self.set_status(f"{label}: opened in terminal")
             self.log("Launching Media Prep in a terminal window...", "info")
-        self.log(f"Project: {project_path}", "info")
+        self.log(f"Source Folder: {project_path}", "info")
         self.log(" ".join(f'"{c}"' if " " in c else c for c in cmd), "info")
 
-        if bool(self._stream_to_gui_var.get()):
+        if self._stream_to_gui_var.get() or sys.platform != "win32":
             self._run_streamed(cmd, label=label, project_path=project_path, is_analyze=is_analyze)
-            return
+        else:
+            self._run_terminal(cmd, label=label, project_path=project_path, is_analyze=is_analyze)
 
+    def _start_operation(self):
+        if self._running:
+            return None
         try:
-            if sys.platform == "win32":
-                title = "Media Prep — " + ("Analyze" if is_analyze else "Apply")
-                post_lines = None
-                if not is_analyze:
-                    # Prompt user in the same terminal window after Media Prep finishes.
-                    # If they choose Yes, open Make Show GUI preloaded to this project.
-                    safe_proj = project_path.replace("\"", "\"\"")
-                    safe_scripts = SCRIPTS_DIR.replace("\"", "\"\"")
-                    post_lines = [
-                        "echo.",
-                        "echo Next step? (Y/N)",
-                        "set /p COT_NEXT=Open Make Show for this project now? ",
-                        "if /I \"%COT_NEXT%\"==\"Y\" (",
-                        f"  set \"COT_PROJECT_PATH={safe_proj}\"",
-                        f"  start \"\" \"{sys.executable}\" \"{os.path.join(safe_scripts, 'cot_gui', 'make_show_gui.py')}\"",
-                        ")",
-                    ]
-                ok = launch_interactive_windows(
-                    title=title,
-                    cmd=cmd,
-                    cwd=SCRIPTS_DIR,
-                    env=os.environ.copy(),
-                    bat_path=os.path.join(SCRIPTS_DIR, "_media_prep_launcher.bat"),
-                    log_path=os.path.join(SCRIPTS_DIR, "launcher_log.txt"),
-                    post_bat_lines=post_lines,
-                )
-                if not ok:
-                    messagebox.showerror("Launch Error", "Failed to open terminal (see launcher_log.txt).")
-                    return
-            else:
-                subprocess.Popen(
-                    cmd,
-                    cwd=SCRIPTS_DIR,
-                    env=os.environ.copy(),
-                )
-        except Exception as e:
-            messagebox.showerror("Launch Error", f"Failed to open terminal:\n{e}")
-            return
-
-    def _run_streamed(self, cmd, *, label: str, project_path: str, is_analyze: bool):
-        if self._proc is not None:
-            messagebox.showerror("Already Running", "A Media Prep process is already running.")
-            return
-
-        self.show_progress()
+            marker_dir = Path(tempfile.mkdtemp(prefix="cot-media-prep-"))
+        except OSError as exc:
+            self.set_feedback("error", f"Cannot prepare Media Prep cancellation: {exc}")
+            return None
+        self._stop_file = marker_dir / "stop"
+        self._stop_requested = False
+        self._running = True
         self._set_running_state(True)
-        try:
-            self._progress.configure(mode="indeterminate")
-        except Exception:
-            pass
+        self._progress.configure(mode="indeterminate")
+        self.show_progress()
+        return dict(os.environ, PYTHONUNBUFFERED="1", COT_MEDIA_PREP_STOP_FILE=str(self._stop_file))
 
-        self.log("-" * 56, "info")
-
-        def _worker():
-            def _do_run(_artifact: LastRunArtifact):
-                env = os.environ.copy()
-                env["PYTHONUNBUFFERED"] = "1"
-
-                creationflags = 0
-                if sys.platform == "win32":
-                    creationflags = CREATE_NO_WINDOW
-
-                self._proc = launch_streamed_hidden(
-                    cmd=cmd,
-                    cwd=SCRIPTS_DIR,
-                    env=env,
-                    on_line=lambda s: self.log(s, "info"),
-                    creationflags=creationflags,
-                    log_path=os.path.join(SCRIPTS_DIR, "launcher_log.txt"),
-                )
-
-                rx = re.compile(r"\[(\d+)\s*/\s*(\d+)\]")
-                rc = 1
-                try:
-                    assert self._proc.stdout is not None
-                    for line in self._proc.stdout:
-                        s = (line or "").rstrip("\n")
-                        if not s:
-                            continue
-                        self.log(s, "info")
-
-                        m = rx.search(s)
-                        if m:
-                            try:
-                                i = int(m.group(1))
-                                n = int(m.group(2))
-                                if n > 0:
-                                    frac = max(0.0, min(1.0, i / float(n)))
-                                    pct = int(round(100.0 * frac))
-                                    self.set_status(f"{label}: {i}/{n} ({pct}%)")
-                                    try:
-                                        self._progress.configure(mode="determinate")
-                                        self._progress.set(frac)
-                                    except Exception:
-                                        pass
-                            except Exception:
-                                pass
-
-                    rc = int(self._proc.wait())
-                finally:
-                    self._proc = None
-
-                try:
-                    _artifact.set_output("return_code", rc)
-                except Exception:
-                    pass
-                try:
-                    _artifact.finish(ok=(rc == 0), return_code=rc)
-                except Exception:
-                    pass
-
-                return rc
-
+    def _finish_operation(self, label, project_path, return_code, *, error="", warning="", ask_next=False):
+        stopped = self._stop_requested
+        marker = self._stop_file
+        self._running = False
+        self._proc = None
+        self._stop_file = None
+        if marker is not None:
             try:
-                rc = int(
-                    run_with_artifact(
-                        artifact_path=os.path.join(SCRIPTS_DIR, "last_run_media_prep.json"),
-                        tool="media_prep_streamed",
-                        inputs={
-                            "label": label,
-                            "cmd": list(cmd),
-                        },
-                        log_path=os.path.join(SCRIPTS_DIR, "launcher_log.txt"),
-                        preflight=True,
-                        fn=_do_run,
-                    )
-                )
-            except Exception as e:
-                self.after(0, lambda: messagebox.showerror("Launch Error", f"Failed to start:\n{e}"))
-                self.after(0, self.hide_progress)
-                self._proc = None
-                return
-
-            try:
-                import gc
-                gc.collect()
-            except Exception:
+                marker.unlink(missing_ok=True)
+                marker.parent.rmdir()
+            except OSError:
                 pass
+        self.hide_progress()
+        self._progress.configure(mode="indeterminate")
+        self._set_running_state(False)
+        if stopped:
+            self.set_feedback("warning", f"{label}: stopped. Inspect the log for partial preparation results.")
+        elif error or return_code != 0:
+            detail = error or f"Media Prep exited with status {return_code}."
+            self.set_feedback("error", f"{label}: {detail}")
+            self.log(detail, "error")
+            messagebox.showerror("Media Prep failed", detail, parent=self)
+        elif warning:
+            self.set_feedback("warning", f"{label}: {warning}")
+        else:
+            self.set_feedback("success", f"{label}: completed successfully.")
+            self.log(f"{label}: completed successfully.", "success")
+            if ask_next:
+                self._prompt_next_tool(project_path=project_path)
 
-            def _finish():
-                try:
-                    self._progress.configure(mode="indeterminate")
-                except Exception:
-                    pass
-
-                self.hide_progress()
-                self._set_running_state(False)
-                if rc == 0:
-                    self.set_status(f"{label}: done")
-                    self.log(" ", "info")
-                    self.log(f"{label}: completed successfully.", "info")
-                    if not is_analyze:
-                        try:
-                            self._prompt_next_tool(project_path=project_path)
-                        except Exception:
-                            pass
-                else:
-                    self.set_status(f"{label}: failed ({rc})")
-                    self.log(" ", "info")
-                    self.log(f"{label}: failed with exit code {rc}", "error")
-
-            self.after(0, _finish)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _prompt_next_tool(self, *, project_path: str) -> None:
-        project_path = os.path.normpath(project_path)
-        if not project_path or not os.path.isdir(project_path):
+    def _run_terminal(self, cmd, *, label, project_path, is_analyze):
+        env = self._start_operation()
+        if env is None:
             return
-
-        proceed = messagebox.askyesno(
-            "Next step",
-            "Media Prep completed.\n\n"
-            "Open Make Show for this project now?\n\n"
-            f"{project_path}",
-        )
-        if not proceed:
-            return
-
-        target = os.path.join(SCRIPTS_DIR, "cot_gui", "make_show_gui.py")
-        if not os.path.isfile(target):
-            target = os.path.join(SCRIPTS_DIR, "make_show_gui.py")
-        if not os.path.isfile(target):
-            messagebox.showerror("Not found", f"make_show_gui.py not found in:\n{SCRIPTS_DIR}")
-            return
-
-        env = os.environ.copy()
-        env["COT_SCRIPTS_DIR"] = SCRIPTS_DIR
-        env["PYTHONPATH"] = SCRIPTS_DIR
-        env["COT_PROJECT_PATH"] = project_path
-
+        wrapper = os.path.join(SCRIPTS_DIR, "cot_core", "media_prep_terminal.py")
         try:
-            subprocess.Popen(
-                [sys.executable, target],
-                cwd=SCRIPTS_DIR,
-                env=env,
+            self._proc = subprocess.Popen(
+                [cmd[0], wrapper, "analyze" if is_analyze else "apply", *cmd],
+                cwd=SCRIPTS_DIR, env=env, creationflags=CREATE_NEW_CONSOLE)
+        except OSError as exc:
+            self._finish_operation(label, project_path, None, error=str(exc))
+            return
+
+        def poll():
+            status = self._proc.poll()
+            if status is None:
+                self.after(200, poll)
+                return
+            open_movie = status == OPEN_MOVIE_REQUESTED and not self._stop_requested
+            self._finish_operation(label, project_path, 0 if open_movie else status)
+            if open_movie:
+                self._launch_movie(project_path)
+
+        self.after(150, poll)
+
+    def _run_streamed(self, cmd, *, label, project_path, is_analyze):
+        env = self._start_operation()
+        if env is None:
+            return
+
+        def update_progress(done, total):
+            if not self._running or self._stop_requested:
+                return
+            fraction = max(0, min(1, done / total))
+            self.set_status(f"{label}: {done}/{total} ({fraction:.0%})")
+            self._progress.stop()
+            self._progress.configure(mode="determinate")
+            self._progress.set(fraction)
+
+        warning = ""
+
+        def run(_artifact):
+            nonlocal warning
+            proc = launch_streamed_hidden(
+                cmd=cmd, cwd=SCRIPTS_DIR, env=env,
                 creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                **({"start_new_session": True} if sys.platform != "win32" else {}),
             )
-        except Exception as e:
-            messagebox.showerror("Launch Error", f"Failed to start Make Show:\n\n{e}")
+            self._proc = proc
+            try:
+                with proc.stdout as stream:
+                    for line in stream:
+                        stripped = line.rstrip()
+                        if not stripped:
+                            continue
+                        if is_analyze and stripped.startswith(ANALYSIS_WARNING_PREFIX):
+                            warning = stripped.removeprefix(ANALYSIS_WARNING_PREFIX).strip()
+                            self.log(stripped, "warning")
+                        else:
+                            self.log(stripped, "info")
+                        match = re.search(r"\[(\d+)\s*/\s*(\d+)\]", stripped)
+                        if match and int(match[2]):
+                            self.post_ui(update_progress, int(match[1]), int(match[2]))
+                rc = proc.wait()
+                if rc:
+                    raise subprocess.CalledProcessError(rc, cmd)
+            finally:
+                if proc.poll() is None:
+                    terminate_process(proc, timeout_sec=0.7)
+            return rc
+
+        def worker():
+            result, error = None, ""
+            try:
+                report_dir = settings_dir() / "diagnostics"
+                result = run_with_artifact(
+                    artifact_path=str(report_dir / "last_run_media_prep.json"),
+                    tool="media_prep_streamed", inputs={"label": label, "cmd": cmd}, fn=run)
+            except subprocess.CalledProcessError as exc:
+                result = exc.returncode
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+
+            self.post_ui(lambda: self._finish_operation(
+                label, project_path, result, error=error, warning=warning, ask_next=not is_analyze))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _prompt_next_tool(self, *, project_path):
+        if messagebox.askyesno(
+                "Next step", f"Open Create Movie for this source folder now?\n\n{project_path}",
+                parent=self):
+            self._launch_movie(project_path)
+
+    def _launch_movie(self, project_path):
+        try:
+            handoff_to_next(self, "make_show_gui.py", project_path=project_path,
+                            extra_env={"COT_MAKE_SHOW_MODE": "E"})
+        except Exception as exc:
+            messagebox.showerror("Create Movie did not open", str(exc), parent=self)
 
 
 if __name__ == "__main__":

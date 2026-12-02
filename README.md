@@ -1,6 +1,4 @@
-# YouTube Movie Toolkit v4.3.19
-
-[Download v4.3.19](https://github.com/kchorst/YouTubeMovieToolkit/releases/tag/v4.3.19) · [Windows setup](README_SETUP.txt)
+# YouTube Video Toolkit v4.3.26
 
 Windows desktop toolkit for turning travel photos and clips into MP4 movies, optionally adding music, drafting YouTube metadata, and managing videos and playlists on YouTube.
 
@@ -12,11 +10,3 @@ Windows desktop toolkit for turning travel photos and clips into MP4 movies, opt
 Source images and clips stay in place. Media exclusions are recorded in the trip's selection manifest. Audio changes create a separate MP4. Local metadata and optional local AI suggestions do not publish to YouTube.
 
 Use **YouTube Metadata — Review / Edit Live** to update a posted video and **Playlist Manager** for membership and playlist organization. Open [USER_GUIDE.md](USER_GUIDE.md) for current controls, workflow details, and recovery steps. [RELEASE_NOTES.md](RELEASE_NOTES.md) and [QA_REPORT.md](QA_REPORT.md) track changes and verification status.
-
-## License
-
-This project is source-available for noncommercial use under the **PolyForm Noncommercial License 1.0.0**. See [`LICENSE.md`](LICENSE.md) for the full terms.
-
-Commercial use, resale, paid client deployment, or use inside a commercial product or service is not granted by this license unless the copyright holder gives separate written permission.
-
-Required Notice: Copyright © 2026 Kevin Horst.

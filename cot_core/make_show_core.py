@@ -16,7 +16,7 @@ def run_batch_silent(
     stop_event=None,
     pause_event=None,
     log_cb: Optional[Callable[[str], None]] = None,
-) -> None:
+) -> list[tuple[str, str]]:
     if log_cb:
         log_cb("Loading make_show...")
 
@@ -37,14 +37,7 @@ def run_batch_silent(
 
     subfolders = make_show.get_subfolders(root)
     if not subfolders:
-        # Support both batch roots and a single project folder containing images.
-        try:
-            if make_show.count_images(root) > 0:
-                subfolders = [root]
-        except Exception:
-            pass
-    if not subfolders:
-        raise RuntimeError(f"No image folders found in: {root}")
+        raise RuntimeError(f"No trip subfolders found in: {root}")
 
     fps = make_show.FPS
     frames_per_image = round((60.0 / float(bpm)) * fps)
@@ -79,7 +72,7 @@ def run_batch_silent(
         log_cb(f"Found {len(subfolders)} subfolder(s)")
         log_cb(f"BPM={bpm} FPS={fps} frames_per_image={frames_per_image}")
 
-    make_show.mode_batch_silent(
+    return make_show.mode_batch_silent(
         subfolders,
         frames_per_image,
         frames_hold,
