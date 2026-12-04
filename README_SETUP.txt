@@ -1,7 +1,7 @@
-YouTube Video Toolkit v4.3.26 — Windows setup
+YouTube Video Toolkit v4.3.27 — Windows setup
 
 1. Close existing Toolkit windows and keep your previous installation.
-   Extract YouTube_Video_Toolkit_v4.3.26.zip into a new folder. Open the
+   Extract YouTube_Video_Toolkit_v4.3.27.zip into a new folder. Open the
    YouTube_Video_Toolkit directory containing launch.bat.
 
 2. Install 64-bit Python 3.12 for Windows. From Command Prompt inside the
@@ -22,7 +22,7 @@ YouTube Video Toolkit v4.3.26 — Windows setup
    repair HEIF/HEIC support.
 
 3. Double-click launch.bat or run it from Command Prompt. The window
-   title shows YouTube Video Toolkit v4.3.26. Check Running from:
+   title shows YouTube Video Toolkit v4.3.27. Check Running from:
    to confirm you opened the intended installation. If dependency
    setup failed, run the exact Python install command printed by
    launch.bat.

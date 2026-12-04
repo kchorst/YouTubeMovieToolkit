@@ -1,4 +1,10 @@
-# Release Notes v4.3.26
+# Release Notes v4.3.27
+
+- **Upload quota handling:** estimated quota stops and YouTube quota/upload-limit responses now stop remaining uploads with a warning that distinguishes estimates from server limits and reports confirmed progress. Unconfirmed video attempts remain subject to reconciliation; a video confirmed before a thumbnail quota error remains recorded as uploaded.
+- **Dialog and error handling:** important dialogs are raised above the main window on Windows, and upload worker errors retain their details in the log and UI.
+- **Audio selection:** browsing for an audio file selects the "Use selected audio for all" mode automatically; audio controls remain unavailable when all audio is removed.
+
+## Release Notes v4.3.26
 
 - **Upload window opens reliably.** The tool now keeps signalling that its window is ready until it is visible, and the launcher waits up to 60 seconds. This fixes "The tool did not signal that its window had opened" when Upload was slow to load.
 - **Launcher stays out of the way.** When one tool hands off to another (Create Movie → Local Metadata → Upload), the launcher stays hidden until the last tool closes and no longer allows a duplicate tool to start meanwhile.

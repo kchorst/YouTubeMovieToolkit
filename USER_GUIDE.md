@@ -1,4 +1,4 @@
-# YouTube Video Toolkit User Guide v4.3.26
+# YouTube Video Toolkit User Guide v4.3.27
 
 See `README_SETUP.txt` for Windows installation. The launcher title shows the running version and **Running from:** identifies the installation. Use **Settings** for source/output folders, FFmpeg/FFprobe, optional local AI and YouTube connection settings. **Save and Close** applies the changes.
 

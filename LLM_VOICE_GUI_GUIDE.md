@@ -1,4 +1,4 @@
-# Optional Local LLM voice guide v4.3.26
+# Optional Local LLM voice guide v4.3.27
 
 Start a local OpenAI-compatible model server and open **Settings**. Choose
 **1. Use Local LLM (optional AI)**, select the endpoint and model, and click

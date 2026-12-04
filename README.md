@@ -1,4 +1,4 @@
-# YouTube Video Toolkit v4.3.26
+# YouTube Video Toolkit v4.3.27
 
 Windows desktop toolkit for turning travel photos and clips into MP4 movies, optionally adding music, drafting YouTube metadata, and managing videos and playlists on YouTube.
 

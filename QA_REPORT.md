@@ -1,4 +1,13 @@
-# QA report v4.3.26
+# QA report v4.3.27
+
+The focused upload-quota regression tests passed (8 tests), covering estimated
+quota stops, YouTube quota responses, confirmed video uploads with thumbnail
+quota errors, reconciliation messaging, and unrelated errors. Changed Python
+modules compiled successfully and `git diff --check` passed. No live YouTube
+request or native Windows GUI session was run; full release packaging and
+extracted-ZIP verification remain outstanding.
+
+## QA report v4.3.26
 
 Changed modules were compiled and the process-liveness and handoff-marker helpers were exercised offline. The launcher handoff, ready-signal retry, batch window, colour coding, Review Next Pending and remembered upload declarations were not exercised in a native Windows session and no live YouTube upload was run. Please verify those on Windows.
 
