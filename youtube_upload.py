@@ -62,6 +62,7 @@ import re
 
 from cot_core.upload_identity import normal_path
 from cot_core.upload_journal import UploadJournal, UploadBlocked
+from cot_core.upload_core import is_quota_error
 from cot_core.upload_review import (
     UploadStopped, build_upload_review, check_upload_deadline, format_review, remaining_time,
     staged_thumbnail, staged_upload, verify_review_rows,
@@ -531,7 +532,8 @@ def run_uploads(dry_run=False, *, selected_movies=None, privacy_override=None, u
         raise ValueError("Review the exact files, metadata and YouTube channel before sending.")
     review = approved_review
     result = {"uploaded": [], "failed": [], "warnings": [], "dry_run": dry_run,
-              "previewed": 0, "quota_stopped": False, "stopped": False, "total_selected": len(review.movies)}
+              "previewed": 0, "quota_stopped": False, "quota_source": None,
+              "stopped": False, "total_selected": len(review.movies)}
     _review_matches_configuration(review)
     if dry_run:
         print(format_review(review))
@@ -561,6 +563,7 @@ def run_uploads(dry_run=False, *, selected_movies=None, privacy_override=None, u
             use_thumbnail = bool(movie.thumbnail_sha256)
             if not quota.can_upload(with_thumbnail=use_thumbnail):
                 result["quota_stopped"] = True
+                result["quota_source"] = "estimate"
                 break
             if progress:
                 progress(f"Preparing {movie.path}")
@@ -588,6 +591,9 @@ def run_uploads(dry_run=False, *, selected_movies=None, privacy_override=None, u
                     detail = f"Attempt {attempt[:12]} requires reconciliation. Do not retry this asset. {detail}"
                 result["failed"].append({**failure, "reason": detail})
                 result["stopped"] = isinstance(exc, UploadStopped)
+                if is_quota_error(exc):
+                    result["quota_stopped"] = True
+                    result["quota_source"] = "youtube"
                 # An unresolved accepted/indeterminate outcome must be visible before any other send.
                 break
             quota.charge(UNITS_PER_UPLOAD)
@@ -599,6 +605,10 @@ def run_uploads(dry_run=False, *, selected_movies=None, privacy_override=None, u
                     quota.charge(UNITS_PER_THUMBNAIL)
                 except Exception as exc:
                     result["warnings"].append(f"Video {youtube_id} was saved. Thumbnail was not confirmed: {exc}")
+                    if is_quota_error(exc):
+                        result["quota_stopped"] = True
+                        result["quota_source"] = "youtube"
+                        break
             if cancel_event is not None and cancel_event.is_set():
                 result["stopped"] = True
                 break
@@ -834,7 +844,11 @@ def main():
             for warning in results["warnings"]:
                 print(warning)
             if results["quota_stopped"]:
-                print("Quota limit stopped the remaining uploads.")
+                if results["quota_source"] == "estimate":
+                    print("UPLOAD STOPPED: Estimated API quota and safety buffer do not allow another upload.")
+                else:
+                    print("UPLOAD STOPPED: YouTube reported a daily quota or upload limit.")
+                print("API quota normally resets at midnight Pacific time; channel upload limits may differ.")
         else:
             print("Cancelled without uploading.")
 

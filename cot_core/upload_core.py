@@ -1,7 +1,30 @@
 import os
 import sys
 import importlib
+import json
 from typing import Callable, Optional
+
+
+def is_quota_error(error: Exception) -> bool:
+    """Recognize YouTube's daily quota and upload-limit error reasons."""
+    try:
+        from googleapiclient.errors import HttpError
+    except ImportError:
+        return False
+    if not isinstance(error, HttpError):
+        return False
+    try:
+        data = json.loads(error.content)
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("error"), dict):
+        return False
+    errors = data["error"].get("errors")
+    if not isinstance(errors, list):
+        return False
+    return any(isinstance(item, dict) and item.get("reason") in {
+        "quotaExceeded", "dailyLimitExceeded", "dailyLimitExceededUnreg", "uploadLimitExceeded"
+    } for item in errors)
 
 
 def _ensure_repo_root_on_path() -> str:

@@ -141,6 +141,17 @@ def _focus_window(win):
 
     win.after(80, _do)
 
+def bring_dialog_to_front(dialog, parent=None):
+    """Raise a modal dialog above its parent and give it keyboard focus (Windows may open it behind)."""
+    try:
+        dialog.lift(parent) if parent is not None else dialog.lift()
+        dialog.attributes("-topmost", True)
+        dialog.focus_force()
+        dialog.after(700, lambda: dialog.attributes("-topmost", False) if dialog.winfo_exists() else None)
+    except Exception:
+        pass
+
+
 class CotBaseWindow(ctk.CTk):
     """
     Row layout:

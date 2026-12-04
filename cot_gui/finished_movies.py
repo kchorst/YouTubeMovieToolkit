@@ -12,6 +12,7 @@ from cot_core.upload_identity import normal_path
 from cot_core.upload_selection import draft_upload_statuses
 from cot_core.window_geometry import fit_dialog_to_screen
 from cot_gui.draft_review import _matching_row, _read_csv, _save_csv, create_manual_draft_row, open_draft_review
+from cot_gui.cot_base_gui import bring_dialog_to_front
 
 
 def choose_finished_folder(parent, initial=""):
@@ -54,6 +55,7 @@ def open_finished_movies(parent, *, folder, csv_path, get_upload_log, stage, on_
     win.title("Batch Metadata for Finished MP4s")
     win.transient(parent)
     fit_dialog_to_screen(win, width=880, height=640, min_width=570, min_height=420)
+    win.after(100, lambda: bring_dialog_to_front(win, parent))
     win.grid_columnconfigure(0, weight=1)
     win.grid_rowconfigure(2, weight=1)
     ctk.CTkLabel(win, text=folder, anchor="w", wraplength=510).grid(

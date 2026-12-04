@@ -354,9 +354,7 @@ class AddSoundGui(CotBaseWindow):
         )
 
     def _on_audio_mode_change(self) -> None:
-        selected = (self._audio_mode_var.get() == "Use selected audio for all"
-                    and self._mix_mode_var.get() != "Remove all audio")
-        state = "normal" if selected else "disabled"
+        state = "disabled" if self._mix_mode_var.get() == "Remove all audio" else "normal"
         try:
             self._audio_entry.configure(state=state)
             self._audio_browse.configure(state=state)
@@ -387,6 +385,7 @@ class AddSoundGui(CotBaseWindow):
         path = filedialog.askopenfilename(title="Select audio file", filetypes=[("Audio", exts), ("All files", "*.*")])
         if path:
             self._audio_var.set(path)
+            self._audio_mode_var.set("Use selected audio for all")
             _cfg_set(LAST_AUDIO_PATH=path, AUDIO_DIR=os.path.dirname(path))
 
     def _browse_output(self) -> None:

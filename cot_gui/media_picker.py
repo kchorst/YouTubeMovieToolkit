@@ -10,6 +10,7 @@ import customtkinter as ctk
 from cot_core.media_selections import media_files, read_exclusions, set_exclusions, manifest_path
 from cot_core.window_geometry import fit_dialog_to_screen
 from cot_core.image_support import open_image, IMAGE_EXTENSIONS
+from cot_gui.cot_base_gui import bring_dialog_to_front
 
 
 def open_media_picker(parent, source: str, on_saved=None):
@@ -152,7 +153,7 @@ def open_media_picker(parent, source: str, on_saved=None):
     win.protocol("WM_DELETE_WINDOW", close)
     win.transient(parent)
     win.grab_set()
-    win.after(100, win.lift)
+    win.after(100, lambda: bring_dialog_to_front(win, parent))
     return win
 
 
@@ -185,5 +186,5 @@ def open_batch_media_picker(parent, source_root: str, on_saved=None):
     ctk.CTkButton(win, text="Review Selected Trip", command=review).pack(padx=16, pady=10)
     ctk.CTkButton(win, text="Finished Reviewing Trips", command=win.destroy,
                   fg_color="#565656").pack(padx=16, pady=10)
-    win.after(100, win.lift)
+    win.after(100, lambda: bring_dialog_to_front(win, parent))
     return win

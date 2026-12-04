@@ -13,7 +13,7 @@ sys.path.insert(0, SCRIPTS_DIR)
 
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
-from cot_gui.cot_base_gui import CotBaseWindow, handoff_to_next
+from cot_gui.cot_base_gui import CotBaseWindow, handoff_to_next, bring_dialog_to_front
 from cot_core.crash_utils import install_global_crash_handler
 from cot_core.window_geometry import fit_dialog_to_screen
 from cot_core.upload_selection import (pending_items, validated_selection,
@@ -21,6 +21,7 @@ from cot_core.upload_selection import (pending_items, validated_selection,
                                        pending_diagnostics_message)
 from cot_core.upload_options import validate_upload_options
 from cot_core.upload_identity import normal_path
+from cot_core.upload_core import is_quota_error
 
 try:
     import cot_config as cfg
@@ -56,8 +57,8 @@ def _config_value(key, default=""):
 
 
 def _declaration_defaults_path():
-    from cot_core.settings_store import settings_file
-    return settings_file("upload_declarations.json")
+    from cot_core.settings_store import settings_dir
+    return str(settings_dir() / "upload_declarations.json")
 
 
 def _load_declaration_defaults():
@@ -72,9 +73,11 @@ def _load_declaration_defaults():
 
 def _save_declaration_defaults(values):
     try:
-        with open(_declaration_defaults_path(), "w", encoding="utf-8") as stream:
+        path = _declaration_defaults_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as stream:
             json.dump(values, stream)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -575,13 +578,18 @@ class UploadGui(CotBaseWindow):
                 result = worker()
                 self._worker_events.put(("done", (result, None)))
             except Exception as exc:
-                self._worker_events.put(("done", (None, str(exc) or type(exc).__name__)))
+                self._worker_events.put(("done", (None, exc)))
         def poll():
             try:
                 while True:
                     event, value = self._worker_events.get_nowait()
                     if event == "done":
-                        complete(*value)
+                        try:
+                            complete(*value)
+                        except Exception as exc:
+                            self._set_worker_controls(False)
+                            self.set_feedback("error", "Upload screen error: " + (str(exc) or type(exc).__name__))
+                            self.log("UPLOAD SCREEN ERROR: " + (str(exc) or type(exc).__name__), "error")
                         return
                     if not self._stop_event.is_set():
                         self.set_status(value)
@@ -689,8 +697,11 @@ class UploadGui(CotBaseWindow):
         cancel.pack(side="right", padx=6, pady=6)
         ctk.CTkButton(actions, text="Approve Exact Uploads", command=approve).pack(side="right", padx=6, pady=6)
         dialog.bind("<Escape>", lambda _: dialog.destroy())
+        # CTkToplevel can open behind the main window, leaving the upload looking stalled.
+        bring_dialog_to_front(dialog, self)
         dialog.wait_visibility()
         dialog.grab_set()
+        bring_dialog_to_front(dialog, self)
         cancel.focus_set()
         self.wait_window(dialog)
         return confirmed
@@ -725,7 +736,7 @@ class UploadGui(CotBaseWindow):
         def complete(_result, error):
             self._set_worker_controls(False)
             if error:
-                self.set_feedback("error", "Reconciliation stopped: " + error)
+                self.set_feedback("error", "Reconciliation stopped: " + (str(error) or type(error).__name__))
             else:
                 self.set_feedback("success", "You can review and upload this movie again." if no_upload
                                   else "Video verified and recorded as uploaded.")
@@ -846,17 +857,23 @@ class UploadGui(CotBaseWindow):
         cancel = ctk.CTkButton(dialog, text="Cancel", font=text_font, height=36, command=dialog.destroy)
         cancel.grid(row=1, column=0, sticky="e", padx=14, pady=(4, 12))
         dialog.bind("<Escape>", lambda _: dialog.destroy())
+        bring_dialog_to_front(dialog, self)
         dialog.wait_visibility()
         dialog.grab_set()
+        bring_dialog_to_front(dialog, self)
         cancel.focus_set()
         self.wait_window(dialog)
         return result
 
     def _finish(self, result=None, error=None):
         self._set_worker_controls(False)
+        quota_message = None
         if error:
             self.set_feedback("error", "Upload failed — no success confirmed; see log for details")
-            self.log("UPLOAD ERROR: " + error, "error")
+            self.log("UPLOAD ERROR: " + (str(error) or type(error).__name__), "error")
+            if is_quota_error(error):
+                quota_message = ("YouTube reported that a daily quota or upload limit has been reached. "
+                                 "No upload was confirmed. Try again later.")
         elif not isinstance(result, dict):
             self.set_feedback("warning", "Upload outcome unconfirmed — check YouTube Studio before retrying")
             self.log("Uploader did not return a verifiable result", "error")
@@ -873,7 +890,19 @@ class UploadGui(CotBaseWindow):
                 lines.extend(f"{item['folder']}: {item['reason']}" for item in failed)
             lines.extend(result.get("warnings", []))
             if result.get("quota_stopped"):
-                lines.append("Quota limit stopped the remaining uploads.")
+                if result.get("quota_source") == "youtube":
+                    quota_message = ("YouTube reported that a daily quota or upload limit has been reached. "
+                                     "The upload session has stopped. Try again later.")
+                else:
+                    quota_message = ("The toolkit's estimated daily API quota and safety buffer do not allow "
+                                     "another upload. This is an estimate, not a confirmation from YouTube.")
+                quota_message += f"\n\n{len(uploaded)} of {result.get('total_selected', len(uploaded))} selected movie(s) confirmed uploaded."
+                if failed:
+                    quota_message += ("\n\nAn upload may be unconfirmed. Use Check Earlier Upload and check "
+                                      "YouTube Studio before retrying.")
+                if result.get("warnings"):
+                    quota_message += "\n\nCheck the upload log for warnings, including any unconfirmed thumbnail."
+                lines.append(quota_message)
             if result.get("stopped"):
                 lines.append("Stopped at user request. Check YouTube Studio before retrying unconfirmed uploads.")
             detail = "\n".join(lines)
@@ -883,6 +912,11 @@ class UploadGui(CotBaseWindow):
                 f"Upload {'complete' if complete else 'incomplete'}: {len(uploaded)} confirmed, "
                 f"{len(failed)} failed/unconfirmed. See log for individual results.")
         self._refresh_candidates()
+        if quota_message:
+            self.set_feedback("warning", "Upload stopped: quota estimate or YouTube limit; see log for details")
+            quota_message += ("\n\nYouTube API quota normally resets at midnight Pacific time; "
+                              "channel upload limits may differ.")
+            messagebox.showwarning("YouTube upload quota warning", quota_message, parent=self)
 
     def _load_status(self):
         if self._running:
@@ -903,10 +937,11 @@ class UploadGui(CotBaseWindow):
         def complete(output, error):
             self._set_worker_controls(False)
             if error:
-                self.log("Could not load upload status: " + error, "error")
+                self.log("Could not load upload status: " + (str(error) or type(error).__name__), "error")
             elif output:
                 self.log(output, "info")
-            self.set_status("Upload status unavailable: " + error if error else "Upload status loaded")
+            self.set_status("Upload status unavailable: " + (str(error) or type(error).__name__)
+                            if error else "Upload status loaded")
 
         self._background(execute, complete)
 

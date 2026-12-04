@@ -11,7 +11,7 @@ sys.path.insert(0, SCRIPTS_DIR)
 
 import customtkinter as ctk
 from tkinter import messagebox
-from cot_gui.cot_base_gui import CotBaseWindow
+from cot_gui.cot_base_gui import CotBaseWindow, bring_dialog_to_front
 from cot_gui.keyboard_navigation import scroll_into_view
 from cot_core.window_geometry import fit_dialog_to_screen
 from cot_core.crash_utils import install_global_crash_handler
@@ -934,7 +934,7 @@ class ViewEditGui(CotBaseWindow):
                           row=0, column=1, sticky="ew", padx=(7, 0))
         dialog.protocol("WM_DELETE_WINDOW", cancel)
         dialog.update_idletasks()
-        dialog.lift(self)
+        bring_dialog_to_front(dialog, self)
         dialog.grab_set()
         dialog.focus_force()
         self.wait_window(dialog)
@@ -991,7 +991,7 @@ class ViewEditGui(CotBaseWindow):
             state="normal" if typed.get().strip() == video_id else "disabled"))
         dialog.protocol("WM_DELETE_WINDOW", cancel)
         dialog.update_idletasks()
-        dialog.lift(self)
+        bring_dialog_to_front(dialog, self)
         dialog.grab_set()
         entry.focus_set()
         self.wait_window(dialog)
